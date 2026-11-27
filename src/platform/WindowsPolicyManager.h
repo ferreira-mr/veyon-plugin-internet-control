@@ -15,6 +15,7 @@ public:
 	static void applyWhitelist(const QStringList& allowedUrls);
 	static void clearPolicies(bool restartBrowsers = true);
 	static bool hasActivePolicies();
+	static QString activeUserSessionId();
 	static void flushDnsFast();
 	static void restartOpenBrowsers();
 

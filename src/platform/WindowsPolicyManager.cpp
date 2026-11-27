@@ -18,9 +18,14 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMap>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
+#include <QSettings>
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -66,6 +71,8 @@ static const REGSAM s_registryViews[] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
 static const QString s_hostsPath = QStringLiteral("C:/Windows/System32/drivers/etc/hosts");
 static const QString s_hostsMarkerStart = QStringLiteral("# --- VEYON INTERNET CONTROL START ---");
 static const QString s_hostsMarkerEnd = QStringLiteral("# --- VEYON INTERNET CONTROL END ---");
+static const QString s_stateKey = QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\VeyonInternetControl");
+static const QString s_policyBackupKey = QStringLiteral("OriginalPolicyBackup");
 
 
 static std::wstring toW(const QString& s)
@@ -102,6 +109,257 @@ static QStringList activeUserSids()
 
 	RegCloseKey(hUsers);
 	return sids;
+}
+
+static QStringList managedPolicyTreePaths()
+{
+	QStringList paths;
+	for (const auto& root : s_chromiumPolicyRoots)
+	{
+		for (const auto& list : s_chromiumListNames)
+		{
+			paths.append(root + QLatin1Char('\\') + list);
+		}
+	}
+	paths.append(s_firefoxPolicyRoot + QStringLiteral("\\Block"));
+	paths.append(s_firefoxPolicyRoot + QStringLiteral("\\Exceptions"));
+	return paths;
+}
+
+static QJsonArray readRegistryValues(HKEY rootKey, const QString& path, REGSAM view, bool& exists)
+{
+	QJsonArray values;
+	const auto widePath = toW(path);
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(rootKey, widePath.c_str(), 0, KEY_QUERY_VALUE | view, &key) != ERROR_SUCCESS)
+	{
+		exists = false;
+		return values;
+	}
+
+	exists = true;
+	DWORD index = 0;
+	while (true)
+	{
+		DWORD nameLength = 512;
+		DWORD dataLength = 1024 * 1024;
+		DWORD type = 0;
+		std::vector<wchar_t> name(nameLength + 1);
+		std::vector<BYTE> data(dataLength);
+		LONG result = RegEnumValueW(key, index, name.data(), &nameLength, nullptr, &type,
+									data.data(), &dataLength);
+		if (result == ERROR_NO_MORE_ITEMS)
+		{
+			break;
+		}
+		if (result == ERROR_MORE_DATA)
+		{
+			name.resize(static_cast<size_t>(nameLength) + 1);
+			data.resize(dataLength);
+			DWORD actualNameLength = static_cast<DWORD>(name.size());
+			DWORD actualDataLength = static_cast<DWORD>(data.size());
+			result = RegEnumValueW(key, index, name.data(), &actualNameLength, nullptr, &type,
+								   data.data(), &actualDataLength);
+			nameLength = actualNameLength;
+			dataLength = actualDataLength;
+		}
+		if (result != ERROR_SUCCESS)
+		{
+			++index;
+			continue;
+		}
+
+		QJsonObject value;
+		value.insert(QStringLiteral("name"), QString::fromWCharArray(name.data(), static_cast<int>(nameLength)));
+		value.insert(QStringLiteral("type"), static_cast<int>(type));
+		value.insert(QStringLiteral("data"), QString::fromLatin1(QByteArray(
+			reinterpret_cast<const char*>(data.data()), static_cast<qsizetype>(dataLength)).toBase64()));
+		values.append(value);
+		++index;
+	}
+
+	RegCloseKey(key);
+	return values;
+}
+
+static QJsonArray captureOriginalPolicies()
+{
+	QJsonArray entries;
+	QVector<QPair<QString, QString>> roots{
+		{ QStringLiteral("HKLM"), QString() }
+	};
+	for (const auto& sid : activeUserSids())
+	{
+		roots.append({ QStringLiteral("HKU"), sid });
+	}
+
+	for (const auto& root : roots)
+	{
+		const auto hiveName = root.first;
+		const auto prefix = root.second;
+		const auto nativeRoot = hiveName == QStringLiteral("HKLM") ? HKEY_LOCAL_MACHINE : HKEY_USERS;
+		const auto fullPath = [&prefix](const QString& path) {
+			return prefix.isEmpty() ? path : prefix + QLatin1Char('\\') + path;
+		};
+
+		for (const auto view : s_registryViews)
+		{
+			const int viewNumber = view == KEY_WOW64_32KEY ? 32 : 64;
+			for (const auto& path : managedPolicyTreePaths())
+			{
+				bool exists = false;
+				const auto values = readRegistryValues(nativeRoot, fullPath(path), view, exists);
+				QJsonObject entry;
+				entry.insert(QStringLiteral("hive"), hiveName);
+				entry.insert(QStringLiteral("path"), fullPath(path));
+				entry.insert(QStringLiteral("view"), viewNumber);
+				entry.insert(QStringLiteral("exists"), exists);
+				entry.insert(QStringLiteral("values"), values);
+				entries.append(entry);
+			}
+
+			for (const auto& rootPath : s_chromiumPolicyRoots)
+			{
+				bool exists = false;
+				const auto values = readRegistryValues(nativeRoot, fullPath(rootPath), view, exists);
+				QJsonArray selectedValues;
+				for (const auto& item : values)
+				{
+					const auto valueName = item.toObject().value(QStringLiteral("name")).toString();
+					for (const auto& name : s_policyDwordNames)
+					{
+						if (valueName.compare(name, Qt::CaseInsensitive) == 0)
+						{
+							selectedValues.append(item);
+							break;
+						}
+					}
+				}
+				QJsonObject entry;
+				entry.insert(QStringLiteral("hive"), hiveName);
+				entry.insert(QStringLiteral("path"), fullPath(rootPath));
+				entry.insert(QStringLiteral("view"), viewNumber);
+				entry.insert(QStringLiteral("exists"), exists);
+				entry.insert(QStringLiteral("values"), selectedValues);
+				entries.append(entry);
+			}
+
+			bool firefoxExists = false;
+			const auto firefoxValues = readRegistryValues(nativeRoot, fullPath(s_firefoxBasePolicyRoot), view, firefoxExists);
+			QJsonArray selectedFirefoxValue;
+			for (const auto& item : firefoxValues)
+			{
+				if (item.toObject().value(QStringLiteral("name")).toString() == QStringLiteral("DisablePrivateBrowsing"))
+				{
+					selectedFirefoxValue.append(item);
+				}
+			}
+			QJsonObject firefoxEntry;
+			firefoxEntry.insert(QStringLiteral("hive"), hiveName);
+			firefoxEntry.insert(QStringLiteral("path"), fullPath(s_firefoxBasePolicyRoot));
+			firefoxEntry.insert(QStringLiteral("view"), viewNumber);
+			firefoxEntry.insert(QStringLiteral("exists"), firefoxExists);
+			firefoxEntry.insert(QStringLiteral("values"), selectedFirefoxValue);
+			entries.append(firefoxEntry);
+		}
+	}
+	return entries;
+}
+
+static void saveOriginalPolicies()
+{
+	QSettings settings(s_stateKey, QSettings::NativeFormat);
+	QJsonArray savedEntries;
+	QSet<QString> savedKeys;
+	if (settings.contains(s_policyBackupKey))
+	{
+		const auto document = QJsonDocument::fromJson(QByteArray::fromBase64(settings.value(s_policyBackupKey).toByteArray()));
+		if (document.isArray())
+		{
+			savedEntries = document.array();
+			for (const auto& item : savedEntries)
+			{
+				const auto entry = item.toObject();
+				savedKeys.insert(QStringLiteral("%1|%2|%3")
+								 .arg(entry.value(QStringLiteral("hive")).toString(),
+									  entry.value(QStringLiteral("path")).toString())
+								 .arg(entry.value(QStringLiteral("view")).toInt()));
+			}
+		}
+	}
+
+	bool changed = false;
+	for (const auto& item : captureOriginalPolicies())
+	{
+		const auto entry = item.toObject();
+		const auto key = QStringLiteral("%1|%2|%3")
+					 .arg(entry.value(QStringLiteral("hive")).toString(),
+						  entry.value(QStringLiteral("path")).toString())
+					 .arg(entry.value(QStringLiteral("view")).toInt());
+		if (!savedKeys.contains(key))
+		{
+			savedKeys.insert(key);
+			savedEntries.append(entry);
+			changed = true;
+		}
+	}
+	if (changed)
+	{
+		settings.setValue(s_policyBackupKey, QJsonDocument(savedEntries).toJson(QJsonDocument::Compact).toBase64());
+	}
+	settings.sync();
+}
+
+static void restoreOriginalPolicies()
+{
+	QSettings settings(s_stateKey, QSettings::NativeFormat);
+	const auto encoded = settings.value(s_policyBackupKey).toByteArray();
+	if (encoded.isEmpty())
+	{
+		return;
+	}
+
+	const auto document = QJsonDocument::fromJson(QByteArray::fromBase64(encoded));
+	if (!document.isArray())
+	{
+		settings.remove(s_policyBackupKey);
+		settings.sync();
+		return;
+	}
+
+	for (const auto& item : document.array())
+	{
+		const auto entry = item.toObject();
+		const auto path = toW(entry.value(QStringLiteral("path")).toString());
+		const auto hive = entry.value(QStringLiteral("hive")).toString() == QStringLiteral("HKLM")
+			? HKEY_LOCAL_MACHINE : HKEY_USERS;
+		const REGSAM view = entry.value(QStringLiteral("view")).toInt() == 32 ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+		const auto values = entry.value(QStringLiteral("values")).toArray();
+		if (values.isEmpty())
+		{
+			continue;
+		}
+
+		HKEY key = nullptr;
+		if (RegCreateKeyExW(hive, path.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+							KEY_SET_VALUE | view, nullptr, &key, nullptr) != ERROR_SUCCESS)
+		{
+			continue;
+		}
+		for (const auto& value : values)
+		{
+			const auto valueObject = value.toObject();
+			const auto name = toW(valueObject.value(QStringLiteral("name")).toString());
+			const auto data = QByteArray::fromBase64(valueObject.value(QStringLiteral("data")).toString().toLatin1());
+			const auto type = static_cast<DWORD>(valueObject.value(QStringLiteral("type")).toInt());
+			RegSetValueExW(key, name.c_str(), 0, type,
+						   reinterpret_cast<const BYTE*>(data.constData()), static_cast<DWORD>(data.size()));
+		}
+		RegCloseKey(key);
+	}
+
+	settings.remove(s_policyBackupKey);
+	settings.sync();
 }
 
 
@@ -385,6 +643,43 @@ DWORD findExplorerPidInActiveSession()
 	return explorerPid;
 }
 
+QString activeUserSessionId()
+{
+	const DWORD explorerPid = findExplorerPidInActiveSession();
+	if (explorerPid == 0)
+	{
+		return {};
+	}
+
+	HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, explorerPid);
+	if (!process)
+	{
+		return {};
+	}
+
+	HANDLE token = nullptr;
+	const bool tokenOpened = OpenProcessToken(process, TOKEN_QUERY, &token) != FALSE;
+	CloseHandle(process);
+	if (!tokenOpened)
+	{
+		return {};
+	}
+
+	TOKEN_STATISTICS statistics{};
+	DWORD returned = 0;
+	const bool readStatistics = GetTokenInformation(token, TokenStatistics, &statistics,
+												 sizeof(statistics), &returned) != FALSE;
+	CloseHandle(token);
+	if (!readStatistics)
+	{
+		return {};
+	}
+
+	return QStringLiteral("%1-%2")
+		.arg(static_cast<quint32>(statistics.AuthenticationId.HighPart), 8, 16, QLatin1Char('0'))
+		.arg(statistics.AuthenticationId.LowPart, 8, 16, QLatin1Char('0'));
+}
+
 bool launchBrowserAsLoggedOnUser(const QString& exePath, bool isChromium)
 {
 	const DWORD explorerPid = findExplorerPidInActiveSession();
@@ -476,6 +771,12 @@ bool launchBrowserAsLoggedOnUser(const QString& exePath, bool isChromium)
 }
 
 } // namespace
+
+
+QString WindowsPolicyManager::activeUserSessionId()
+{
+	return ::activeUserSessionId();
+}
 
 
 void WindowsPolicyManager::restartOpenBrowsers()
@@ -669,7 +970,6 @@ void WindowsPolicyManager::removeAllPolicyKeys()
 
 	regDeleteTree(s_firefoxPolicyRoot + QStringLiteral("\\Block"));
 	regDeleteTree(s_firefoxPolicyRoot + QStringLiteral("\\Exceptions"));
-	regDeleteTree(s_firefoxPolicyRoot);
 	regDeleteValue(s_firefoxBasePolicyRoot, QStringLiteral("DisablePrivateBrowsing"));
 }
 
@@ -710,63 +1010,135 @@ void WindowsPolicyManager::clearHosts()
 
 QString WindowsPolicyManager::normalizeEntry(const QString& input)
 {
-	QString s = input.trimmed().toLower();
-	if (s.isEmpty() || s == QStringLiteral("*") || s == QStringLiteral("<all_urls>"))
+	const QString inputText = input.trimmed();
+	if (inputText.isEmpty() || inputText == QStringLiteral("*") ||
+		inputText == QStringLiteral("<all_urls>"))
 	{
 		return {};
 	}
 
-	const auto schemePos = s.indexOf(QStringLiteral("://"));
-	if (schemePos >= 0)
+	QString scheme = QStringLiteral("*");
+	QString hostAndPath = inputText;
+	const auto schemePos = inputText.indexOf(QStringLiteral("://"));
+	const bool explicitScheme = schemePos >= 0;
+	if (explicitScheme)
 	{
-		s = s.mid(schemePos + 3);
+		scheme = inputText.left(schemePos).toLower();
+		if (scheme != QStringLiteral("http") && scheme != QStringLiteral("https") && scheme != QStringLiteral("*"))
+		{
+			return {};
+		}
+		hostAndPath = inputText.mid(schemePos + 3);
 	}
 
-	s.remove(QLatin1Char('*'));
-	while (s.startsWith(QLatin1Char('.')))
+	const auto slash = hostAndPath.indexOf(QLatin1Char('/'));
+	QString host = (slash < 0 ? hostAndPath : hostAndPath.left(slash)).trimmed().toLower();
+	QString path = slash < 0 ? QString() : hostAndPath.mid(slash);
+	if (host.isEmpty() || host.contains(QLatin1Char('@')) ||
+		!QRegularExpression(QStringLiteral("^[a-z0-9*.-]+(?::[0-9]+)?$")).match(host).hasMatch())
 	{
-		s.remove(0, 1);
-	}
-	if (s.startsWith(QStringLiteral("www.")))
-	{
-		s.remove(0, 4);
-	}
-
-	while (s.endsWith(QLatin1Char('/')))
-	{
-		s.chop(1);
+		return {};
 	}
 
-	return s;
+	bool includeSubdomains = host.startsWith(QStringLiteral("*."));
+	if (includeSubdomains)
+	{
+		host.remove(0, 2);
+	}
+	else if (!explicitScheme)
+	{
+		if (host.startsWith(QStringLiteral("www.")))
+		{
+			host.remove(0, 4);
+		}
+		includeSubdomains = true;
+	}
+
+	if (host.isEmpty() || host.contains(QLatin1Char('*')))
+	{
+		return {};
+	}
+	if (!path.startsWith(QLatin1Char('/')))
+	{
+		path.prepend(QLatin1Char('/'));
+	}
+	while (path.endsWith(QLatin1Char('*')))
+	{
+		path.chop(1);
+	}
+
+	const QString filterHost = includeSubdomains ? host : QStringLiteral(".%1").arg(host);
+	return explicitScheme
+		? QStringLiteral("%1://%2%3").arg(scheme, filterHost, path)
+		: filterHost + path;
+}
+
+
+static bool hasRegistryKey(HKEY rootKey, const QString& subKey)
+{
+	const auto path = toW(subKey);
+	for (const auto view : s_registryViews)
+	{
+		HKEY key = nullptr;
+		if (RegOpenKeyExW(rootKey, path.c_str(), 0, KEY_READ | view, &key) == ERROR_SUCCESS)
+		{
+			RegCloseKey(key);
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static bool hasPoliciesInRoot(HKEY rootKey, const QString& prefix)
+{
+	const auto makePath = [&prefix](const QString& subKey) {
+		return prefix.isEmpty() ? subKey : (prefix + QLatin1Char('\\') + subKey);
+	};
+
+	for (const auto& root : s_chromiumPolicyRoots)
+	{
+		for (const auto& list : s_chromiumListNames)
+		{
+			if (hasRegistryKey(rootKey, makePath(root + QLatin1Char('\\') + list)))
+			{
+				return true;
+			}
+		}
+	}
+
+	if (hasRegistryKey(rootKey, makePath(s_firefoxPolicyRoot)) ||
+		hasRegistryKey(rootKey, makePath(s_firefoxPolicyRoot + QStringLiteral("\\Block"))) ||
+		hasRegistryKey(rootKey, makePath(s_firefoxPolicyRoot + QStringLiteral("\\Exceptions"))))
+	{
+		return true;
+	}
+
+	return false;
 }
 
 
 bool WindowsPolicyManager::hasActivePolicies()
 {
-	for (const auto& root : s_chromiumPolicyRoots)
+	if (hasPoliciesInRoot(HKEY_LOCAL_MACHINE, {}))
 	{
-		for (const auto& list : s_chromiumListNames)
+		return true;
+	}
+
+	for (const auto& sid : activeUserSids())
+	{
+		if (hasPoliciesInRoot(HKEY_USERS, sid))
 		{
-			const auto path = toW(root + QLatin1Char('\\') + list);
-			for (const auto view : s_registryViews)
-			{
-				HKEY key = nullptr;
-				if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ | view, &key) == ERROR_SUCCESS)
-				{
-					RegCloseKey(key);
-					return true;
-				}
-			}
+			return true;
 		}
 	}
 
-	const auto ffBlock = toW(s_firefoxPolicyRoot + QStringLiteral("\\Block"));
-	for (const auto view : s_registryViews)
+	QFile hostsFile(s_hostsPath);
+	if (hostsFile.open(QIODevice::ReadOnly | QIODevice::Text))
 	{
-		HKEY key = nullptr;
-		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ffBlock.c_str(), 0, KEY_READ | view, &key) == ERROR_SUCCESS)
+		const QString content = QString::fromUtf8(hostsFile.readAll());
+		if (content.contains(s_hostsMarkerStart))
 		{
-			RegCloseKey(key);
 			return true;
 		}
 	}
@@ -778,7 +1150,23 @@ bool WindowsPolicyManager::hasActivePolicies()
 void WindowsPolicyManager::clearPolicies(bool restartBrowsers)
 {
 	clearHosts();
-	removeAllPolicyKeys();
+	QSettings state(s_stateKey, QSettings::NativeFormat);
+	const bool hasBackup = state.contains(s_policyBackupKey);
+	const bool legacyBlock = state.value(QStringLiteral("StateSchemaVersion"), 0).toInt() < 2 &&
+		state.value(QStringLiteral("Blocked"), 0).toInt() == 1;
+	if (hasBackup || legacyBlock)
+	{
+		removeAllPolicyKeys();
+		if (hasBackup)
+		{
+			restoreOriginalPolicies();
+		}
+		else
+		{
+			state.setValue(QStringLiteral("Blocked"), 0);
+			state.sync();
+		}
+	}
 	flushDnsFast();
 	notifyPolicyRefresh();
 
@@ -793,6 +1181,7 @@ void WindowsPolicyManager::clearPolicies(bool restartBrowsers)
 
 void WindowsPolicyManager::applyBlockAll()
 {
+	saveOriginalPolicies();
 	clearHosts();
 	removeAllPolicyKeys();
 	applyCommonBrowserLockdown();
@@ -825,28 +1214,58 @@ void WindowsPolicyManager::applyBlockAll()
 
 void WindowsPolicyManager::applyWhitelist(const QStringList& allowedUrls)
 {
-	QStringList domains;
+	QStringList chromiumAllow;
+	QStringList firefoxExceptions;
 	for (const auto& url : allowedUrls)
 	{
-		const auto d = normalizeEntry(url);
-		if (!d.isEmpty() && !domains.contains(d))
+		const auto filter = normalizeEntry(url);
+		if (!filter.isEmpty())
 		{
-			domains.append(d);
+			if (!chromiumAllow.contains(filter))
+			{
+				chromiumAllow.append(filter);
+			}
+
+			const auto separator = filter.indexOf(QStringLiteral("://"));
+			const auto hasScheme = separator >= 0;
+			const auto hostAndPath = hasScheme ? filter.mid(separator + 3) : filter;
+			const auto slash = hostAndPath.indexOf(QLatin1Char('/'));
+			const auto host = hostAndPath.left(slash);
+			QString path = slash >= 0 ? hostAndPath.mid(slash) : QStringLiteral("/*");
+			if (slash >= 0 && !path.endsWith(QLatin1Char('*')))
+			{
+				path.append(QLatin1Char('*'));
+			}
+			const auto scheme = hasScheme ? filter.left(separator) : QStringLiteral("*");
+			if (host.startsWith(QLatin1Char('.')))
+			{
+				const auto exactHost = host.mid(1);
+				const auto pattern = QStringLiteral("%1://%2%3").arg(scheme, exactHost, path);
+				if (!firefoxExceptions.contains(pattern)) firefoxExceptions.append(pattern);
+			}
+			else
+			{
+				const auto rootPattern = QStringLiteral("%1://%2%3").arg(scheme, host, path);
+				const auto subdomainPattern = QStringLiteral("%1://*.%2%3").arg(scheme, host, path);
+				if (!firefoxExceptions.contains(rootPattern)) firefoxExceptions.append(rootPattern);
+				if (!firefoxExceptions.contains(subdomainPattern)) firefoxExceptions.append(subdomainPattern);
+			}
 		}
 	}
 
-	if (domains.isEmpty())
+	if (chromiumAllow.isEmpty())
 	{
-		InternetControlLog::write(QStringLiteral("Whitelist is empty - applying total block"));
-		applyBlockAll();
-		return;
+		chromiumAllow.append(QStringLiteral("about:blank"));
+		chromiumAllow.append(QStringLiteral("edge://newtab"));
+		chromiumAllow.append(QStringLiteral("chrome://newtab"));
+		chromiumAllow.append(QStringLiteral("chrome-untrusted://*"));
 	}
 
+	saveOriginalPolicies();
 	clearHosts();
 	removeAllPolicyKeys();
 	applyCommonBrowserLockdown();
 
-	QStringList chromiumAllow = domains;
 	chromiumAllow.append(QStringLiteral("about:blank"));
 	chromiumAllow.append(QStringLiteral("edge://newtab"));
 	chromiumAllow.append(QStringLiteral("chrome://newtab"));
@@ -861,12 +1280,6 @@ void WindowsPolicyManager::applyWhitelist(const QStringList& allowedUrls)
 		regWriteList(root + QStringLiteral("\\URLWhitelist"), chromiumAllow);
 	}
 
-	QStringList firefoxExceptions;
-	for (const auto& d : domains)
-	{
-		firefoxExceptions.append(QStringLiteral("*://*.%1/*").arg(d));
-		firefoxExceptions.append(QStringLiteral("*://%1/*").arg(d));
-	}
 	regWriteList(s_firefoxPolicyRoot + QStringLiteral("\\Block"), { QStringLiteral("<all_urls>") });
 	regWriteList(s_firefoxPolicyRoot + QStringLiteral("\\Exceptions"), firefoxExceptions);
 
@@ -875,5 +1288,5 @@ void WindowsPolicyManager::applyWhitelist(const QStringList& allowedUrls)
 	notifyPolicyRefresh();
 	restartOpenBrowsers();
 
-	InternetControlLog::write(QStringLiteral("Whitelist applied (%1 allowed domains) and open browsers restarted").arg(domains.size()));
+	InternetControlLog::write(QStringLiteral("Whitelist applied (%1 allowed URL filters) and open browsers restarted").arg(chromiumAllow.size()));
 }

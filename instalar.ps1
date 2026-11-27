@@ -17,6 +17,8 @@ net stop VeyonService 2>$null
 
 Write-Host "[2/4] Copiando internetcontrol.dll para C:\Program Files\Veyon\plugins\..." -ForegroundColor Yellow
 Copy-Item "C:\Projetos\plugin-veyon\build\internetcontrol.dll" "C:\Program Files\Veyon\plugins\" -Force
+New-Item -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Name MachineRole -Value 'Master' -PropertyType String -Force | Out-Null
 
 Write-Host "[3/4] Reiniciando serviço do Veyon e configurando para ocultar computador do professor..." -ForegroundColor Yellow
 net start VeyonService 2>$null

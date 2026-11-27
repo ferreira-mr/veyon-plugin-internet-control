@@ -36,6 +36,7 @@ set_target_properties(veyon-core PROPERTIES
 
 # Plugin target
 add_library(internetcontrol SHARED
+    src/AllowedSitesCatalog.h
     src/InternetControlPlugin.cpp
     src/InternetControlPlugin.h
     src/InternetControlDialog.cpp

@@ -124,12 +124,122 @@ bool WindowsFirewallManager::removeRuleCom(const QString& ruleName)
 	if (SUCCEEDED(hr) && pRules)
 	{
 		Bstr bName(ruleName);
-		hr = pRules->Remove(bName);
+		// Loop up to 32 times in case duplicate rules with the same name exist
+		for (int i = 0; i < 32; ++i)
+		{
+			INetFwRule* pExisting = nullptr;
+			const HRESULT itemHr = pRules->Item(bName, &pExisting);
+			if (SUCCEEDED(itemHr) && pExisting)
+			{
+				pExisting->Release();
+				hr = pRules->Remove(bName);
+				if (FAILED(hr))
+				{
+					break;
+				}
+			}
+			else
+			{
+				if (itemHr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND))
+				{
+					hr = S_OK;
+				}
+				break;
+			}
+		}
 		pRules->Release();
 	}
 	pPolicy->Release();
 
 	return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+}
+
+
+bool WindowsFirewallManager::hasActiveBlockRules()
+{
+	QSettings state(s_stateKey, QSettings::NativeFormat);
+	if (state.value(QStringLiteral("FirewallEnabledByPlugin"), 0).toInt() == 1)
+	{
+		return true;
+	}
+
+	const QStringList ruleNames = {
+		s_blockRuleNameV4,
+		s_blockRuleNameV6,
+		QStringLiteral("Veyon_Internet_Block")
+	};
+
+	ScopedCom com;
+	if (com.isOk())
+	{
+		INetFwPolicy2* pPolicy = getPolicy2();
+		if (pPolicy)
+		{
+			INetFwRules* pRules = nullptr;
+			if (SUCCEEDED(pPolicy->get_Rules(&pRules)) && pRules)
+			{
+				bool found = false;
+				for (const auto& name : ruleNames)
+				{
+					Bstr bName(name);
+					INetFwRule* pRule = nullptr;
+					if (SUCCEEDED(pRules->Item(bName, &pRule)) && pRule)
+					{
+						pRule->Release();
+						found = true;
+						break;
+					}
+				}
+				pRules->Release();
+				pPolicy->Release();
+				return found;
+			}
+			pPolicy->Release();
+		}
+	}
+
+	// Fallback: inspect FirewallRules registry key directly if COM is unavailable
+	HKEY hKey = nullptr;
+	const wchar_t* fwRulesPath = L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules";
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, fwRulesPath, 0, KEY_READ, &hKey) == ERROR_SUCCESS)
+	{
+		wchar_t valName[512];
+		wchar_t valData[2048];
+		DWORD idx = 0;
+		bool found = false;
+		while (!found)
+		{
+			DWORD nameLen = 512;
+			DWORD dataSize = sizeof(valData);
+			DWORD type = 0;
+			const LONG rc = RegEnumValueW(hKey, idx++, valName, &nameLen, nullptr, &type,
+										  reinterpret_cast<LPBYTE>(valData), &dataSize);
+			if (rc == ERROR_NO_MORE_ITEMS)
+			{
+				break;
+			}
+			if (rc != ERROR_SUCCESS)
+			{
+				continue;
+			}
+			if (type == REG_SZ)
+			{
+				const QString entry = QString::fromWCharArray(valData, static_cast<int>(dataSize / sizeof(wchar_t)));
+				for (const auto& name : ruleNames)
+				{
+					if (entry.contains(name, Qt::CaseInsensitive))
+					{
+						found = true;
+						break;
+					}
+				}
+			}
+		}
+		RegCloseKey(hKey);
+		return found;
+	}
+
+	return false;
 }
 
 
@@ -452,7 +562,7 @@ bool WindowsFirewallManager::restoreInternet()
 
 	bool okV4 = removeRuleCom(s_blockRuleNameV4);
 	bool okV6 = removeRuleCom(s_blockRuleNameV6);
-	removeRuleCom(QStringLiteral("Veyon_Internet_Block"));
+	bool okLegacy = removeRuleCom(QStringLiteral("Veyon_Internet_Block"));
 
 	// Fallback via netsh somente se a chamada COM falhou
 	if (!okV4)
@@ -464,6 +574,11 @@ bool WindowsFirewallManager::restoreInternet()
 	{
 		runNetsh({ QStringLiteral("advfirewall"), QStringLiteral("firewall"), QStringLiteral("delete"),
 				   QStringLiteral("rule"), QStringLiteral("name=") + s_blockRuleNameV6 });
+	}
+	if (!okLegacy)
+	{
+		runNetsh({ QStringLiteral("advfirewall"), QStringLiteral("firewall"), QStringLiteral("delete"),
+				   QStringLiteral("rule"), QStringLiteral("name=Veyon_Internet_Block") });
 	}
 
 	restoreFirewallState();

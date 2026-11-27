@@ -9,7 +9,14 @@
 #include "FeatureProviderInterface.h"
 #include "PluginInterface.h"
 
+#include <atomic>
 #include <functional>
+#include <QStringList>
+#include <QPointer>
+#include <QSet>
+
+class QTimer;
+class VeyonMasterInterface;
 
 class InternetControlPlugin : public QObject, public FeatureProviderInterface, public PluginInterface
 {
@@ -21,13 +28,24 @@ public:
 	enum class Command
 	{
 		StartBlock,
-		StopBlock
+		StopBlock,
+		SetMode,
+		UpdateAllowedUrls
 	};
 	Q_ENUM(Command)
 
+	enum class InternetMode
+	{
+		AllowedSites,
+		AllowAll,
+		BlockAll
+	};
+	Q_ENUM(InternetMode)
+
 	enum class Argument
 	{
-		AllowedUrls
+		AllowedUrls,
+		Mode
 	};
 	Q_ENUM(Argument)
 
@@ -41,7 +59,7 @@ public:
 
 	QVersionNumber version() const override
 	{
-		return QVersionNumber(1, 0);
+		return QVersionNumber(1, 2);
 	}
 
 	QString name() const override
@@ -88,14 +106,29 @@ public:
 private:
 	void applyStart(const QStringList& allowedUrls);
 	void applyStop();
+	void applyMode(InternetMode mode, const QStringList& allowedUrls);
+	void initializeServerMode();
+	void checkInteractiveSession();
+	void updateAllowedUrls(const QStringList& allowedUrls);
+	void trackMaster(VeyonMasterInterface& master);
+	void syncConnectedComputers();
 	static void runSerialized(const std::function<void()>& task);
-	static void persistState(bool blocked);
-	static bool persistedState();
+	static void persistState(InternetMode mode, const QString& sessionId, const QStringList& allowedUrls);
+	static bool isStudentMachine();
+	static QString currentSessionIdentity();
 
-	mutable bool m_blocked{false};
-	QStringList m_appliedUrls;
+	InternetMode m_mode{InternetMode::AllowedSites};
+	QStringList m_allowedUrls;
+	QString m_sessionIdentity;
+	QTimer* m_sessionTimer{nullptr};
+	QTimer* m_masterSyncTimer{nullptr};
+	QPointer<VeyonMasterInterface> m_master;
+	QSet<QString> m_syncedComputers;
+	QStringList m_masterAllowedUrls;
 
-	const Feature m_blockFeature;
+	const Feature m_blockTotalFeature;
+	const Feature m_blockWhitelistFeature;
+	const Feature m_allowAllFeature;
 	const Feature m_configureFeature;
 	const FeatureList m_features;
 };

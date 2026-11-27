@@ -11,12 +11,14 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
 ```
                       +-----------------------------+
                       |   Veyon Master (Teacher)    |
-                      |  InternetControlPlugin      |
-                      |  InternetControlDialog      |
+                      |  - InternetBlockTotal       |
+                      |  - InternetBlockWhitelist   |
+                      |  - InternetAllowAll         |
+                      |  - InternetConfigure        |
                       +--------------+--------------+
                                      |
                        Feature::Uid Network Messages
-                       (7b9c1d2e-3f4a-5b6c-...)
+                       (7b9c1d2e-... / 8c0d2e3f-...)
                                      |
                                      v
                       +-----------------------------+
@@ -37,8 +39,13 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
                                                       +-----------------------------+
 ```
 
-### Core Binaries and Targets
+### Core Binaries, Targets & Registered Features
 - **Target Plugin:** `internetcontrol.dll` (installed to `C:\Program Files\Veyon\plugins\internetcontrol.dll`).
+- **Registered Features:**
+  - `InternetBlockTotal` (`7b9c1d2e-3f4a-5b6c-7d8e-9f0a1b2c3d4e`): Action that applies Firewall plus `URLBlocklist = *`.
+  - `InternetBlockWhitelist` (`8c0d2e3f-4a5b-6c7d-8e9f-0a1b2c3d4e5f`): Action applying the editable service catalog and custom URL filters.
+  - `InternetAllowAll` (`bf3c5d6e-7f80-4a91-b2c3-d4e5f6071829`): Action that releases all sites for the current Windows logon session.
+  - `InternetConfigure` (`ae2f4a5b-6c7d-8e9f-0a1b-2c3d4e5f6a7b`): Action feature opening the teacher configuration dialog.
 - **Build Toolchain:** MSYS2 MINGW64 (`g++`, `cmake`, `ninja`, Qt6). **Never use MSVC**; Veyon Windows binaries are built with MinGW GCC and are ABI-incompatible with MSVC.
 - **Verification Tools:**
   - `find_missing_proc.exe`: Verifies PE import table of `internetcontrol.dll` against `veyon-core.dll` and system DLLs.
@@ -62,11 +69,12 @@ c:\Projetos\plugin-veyon\
 └── src/
     ├── InternetControlPlugin.h/.cpp    # Plugin registration, master/server dispatch, serialization
     ├── InternetControlDialog.h/.cpp    # Configuration dialog for allowed URLs on Master
+    ├── AllowedSitesCatalog.h           # Default classroom services and their URL dependencies
     ├── InternetControlLog.h            # Atomic file logging to ProgramData\VeyonInternetControl\internetcontrol.log
     ├── platform/
     │   ├── WindowsFirewallManager.h/.cpp # INetFwPolicy2 COM rules and TCP table reset
     │   └── WindowsPolicyManager.h/.cpp   # Registry policies, Edge hardening, browser restart logic
-    └── resources/                      # Plugin icons (internet-block, internet-configure, etc.)
+    └── resources/                      # Plugin icons (internet-block, internet-configure, internet-whitelist)
 ```
 
 ---
@@ -115,9 +123,12 @@ c:\Projetos\plugin-veyon\
   2. Asynchronously run `WindowsPolicyManager::clearPolicies(true)` in the worker thread.
   3. **CRITICAL:** **NEVER** call `killPublicTcpConnections()` during unblock! When internet is restored, students immediately open pages. Killing TCP connections on unblock causes `ERR_CONNECTION_RESET` in browsers. Only drop TCP connections when **activating** a block.
 
-### F. Worker Thread Serialization
+### F. Worker Thread Serialization & Mode Transitions
 - `InternetControlPlugin::runSerialized()` dispatches tasks to a dedicated single-threaded `QThreadPool` (`maxThreadCount = 1`, `expiryTimeout = -1`).
 - Never run heavy Win32 or COM operations synchronously on the main thread of `veyon-server.exe` as this will freeze the Veyon VNC/RFB frame pipeline.
+- An atomic generation counter `s_taskGeneration` ensures that direct transitions between modes (e.g., Total Block directly to Whitelist Mode) cancel superseded background browser restart operations without double-restarting user browsers.
+- Student installs set `MachineRole=Student`; only that role applies the default allowlist automatically. The selected mode is stored against the interactive logon token and resets to the allowed-site catalog for a new Windows logon.
+- Master actions do not depend on Veyon's designated mode state. Stopping unrelated Veyon features or closing Veyon Master must not change the student's internet mode.
 
 ---
 

@@ -14,6 +14,7 @@ class WindowsFirewallManager
 public:
 	static bool blockInternet();
 	static bool restoreInternet();
+	static bool hasActiveBlockRules();
 	static int killPublicTcpConnections();
 
 private:

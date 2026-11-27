@@ -6,7 +6,7 @@
 
 O **InternetControl** é um plugin de alto desempenho para o **Veyon (versão 4.10+)**, desenvolvido sob medida para **laboratórios de informática e salas de aula com ambiente Windows**. 
 
-Ele oferece ao docente o controle total do acesso à web dos alunos diretamente da barra de ferramentas do **Veyon Master**, permitindo alternar instantaneamente entre **Navegação Livre**, **Bloqueio Total (Sem Internet)** ou **Modo Prova (Apenas Sites Autorizados)** com um único clique.
+Ele inicia os computadores dos alunos em **Somente sites permitidos**, com serviços escolares prontos para uso. Pela barra do **Veyon Master**, o professor pode manter esse padrão, **Liberar Tudo** temporariamente ou **Bloquear Tudo**.
 
 ---
 
@@ -19,6 +19,8 @@ Por padrão, o **Veyon não possui nativamente um recurso para bloquear ou filtr
 O **InternetControl** foi desenvolvido para preencher exatamente essa lacuna:
 - **Devolver o foco pedagógico à aula:** Permite que o professor conduza momentos de explicação teórica ou exercícios práticos mantendo os computadores utilizáveis para os programas da aula, porém sem qualquer distração externa da web.
 - **Ambiente seguro para avaliações e pesquisas dirigidas:** Possibilita a realização de provas online e atividades de pesquisa focada liberando exclusivamente os portais necessários (como Moodle, formulários da instituição ou artigos de referência) e barrando automaticamente todo o restante.
+- **Padrão escolar pronto:** Gemini, Google Classroom, Drive, Docs, Planilhas, Apresentações, Canva e Transit Room começam liberados. O professor pode ajustar cada serviço e acrescentar endereços próprios.
+- **Três comandos de internet:** O professor escolhe diretamente entre somente sites permitidos, liberação total temporária ou bloqueio total. A escolha pode ser aplicada aos alunos selecionados.
 - **Simplicidade e autonomia para o docente:** Sem depender de equipes de infraestrutura, roteadores de rede complexos ou configurações manuais demoradas, o professor ganha o poder de gerenciar a conectividade de toda a sala com um único clique.
 - **Rigor técnico sem atritos:** Funciona de forma automática e transparente em todos os navegadores modernos, impedindo tentativas comuns de burlar o filtro (como abas anônimas ou navegadores secundários) e sem que os alunos percam seus trabalhos ou abas já abertas.
 
@@ -28,7 +30,10 @@ O **InternetControl** foi desenvolvido para preencher exatamente essa lacuna:
 
 | Recurso | Descrição |
 | :--- | :--- |
-| 🛡️ **Dois Modos em Um Botão** | **Bloqueio Total** (desconecta toda a web externa) ou **Modo Whitelist** (libera apenas os sites da aula/prova). |
+| 🛡️ **Somente sites permitidos** | Inicia e mantém os computadores na lista escolar, bloqueando os demais endereços. |
+| 🌐 **Liberar Tudo** | Libera temporariamente todos os sites na sessão atual do aluno. No próximo logon, volta para Somente sites permitidos. |
+| 🚫 **Bloquear Tudo** | Bloqueia o acesso externo sem apagar a lista escolar salva. |
+| ⚙️ **Configurar Sites** | Permite marcar os serviços escolares e cadastrar endereços adicionais. A lista é sincronizada com os alunos quando conectam ao Master. |
 | 🌐 **Compatibilidade Universal** | Suporte total e rigoroso aos principais navegadores: **Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera e Opera GX**. |
 | ⚡ **Atualização Instantânea** | Os navegadores abertos no aluno são atualizados na hora. O professor não precisa pedir para nenhum aluno fechar navegador. |
 | 🔄 **Restauração de Abas** | Ao reiniciar o navegador para aplicar o bloqueio ou liberação, as abas do aluno são preservadas (`--restore-last-session`). Nenhum trabalho escolar é perdido. |
@@ -40,61 +45,59 @@ O **InternetControl** foi desenvolvido para preencher exatamente essa lacuna:
 
 ## 👨‍🏫 Guia de Uso para Professores (Docentes)
 
-Na barra superior do **Veyon Master**, você verá dois botões dedicados ao controle de internet:
+Na barra superior do **Veyon Master**, você verá quatro comandos dedicados ao controle de internet:
 
 ```
-[ 🔴 Bloquear Internet ]   [ ⚙️ Configurar Sites Liberados ]
+[ 🛡️ Somente sites permitidos ]   [ 🌐 Liberar Tudo ]   [ 🚫 Bloquear Tudo ]   [ ⚙️ Configurar Sites ]
 ```
 
-### 1. Como fazer um Bloqueio Total (Aula Expositiva ou Prova Offline)
-Use este modo quando você quiser atenção total dos alunos na explicação ou quando eles estiverem realizando uma atividade sem consulta à internet.
+### 1. Somente sites permitidos
+Este é o padrão aplicado ao entrar em uma nova sessão do Windows no aluno. Permite as ferramentas escolares marcadas e bloqueia os demais sites.
 
-1. Clique no botão **⚙️ Configurar Sites Liberados**.
-2. Clique no botão vermelho **🔴 Bloqueio Total (Limpar Lista)** para deixar a caixa de texto em branco.
-3. Clique em **OK**.
-4. Selecione os computadores dos alunos na grade do Veyon (ou não selecione nenhum para aplicar na sala inteira).
-5. Clique no botão **🔴 Bloquear Internet**.
-   - *O que acontece no aluno:* Todos os navegadores abertos são reiniciados instantaneamente exibindo aviso de bloqueio. Qualquer tentativa de acessar sites externos falhará imediatamente. A rede local e a sua visão no Veyon continuam funcionando perfeitamente.
+- Selecione os alunos desejados e clique em **Somente sites permitidos**. Sem seleção, o comando usa os computadores exibidos pela filtragem atual do Veyon.
+- **Para voltar ao padrão após uma liberação total:** Clique em **Somente sites permitidos**. O aluno usa os serviços e endereços salvos na configuração.
 
 ---
 
-### 2. Como fazer um Modo Prova / Pesquisa (Apenas Sites Autorizados)
-Use este modo para aplicar provas online (Moodle, Google Sala de Aula, formulários) ou aulas de pesquisa dirigida (Wikipédia, Khan Academy).
+### 2. Liberar Tudo
+Use quando os alunos precisarem navegar livremente durante a aula.
 
-1. Clique no botão **⚙️ Configurar Sites Liberados**.
-2. Digite os sites que os alunos **poderão acessar**, um por linha. Exemplos:
+- Selecione os alunos desejados e clique em **Liberar Tudo**. O firewall e as políticas do plugin são removidos para eles.
+- A liberação dura até o próximo logon do Windows. Fechar o Master ou perder a conexão não muda o modo da sessão atual.
+
+### 3. Bloquear Tudo
+Use para impedir o acesso externo à internet.
+
+- Selecione os alunos desejados e clique em **Bloquear Tudo**. O plugin bloqueia por firewall e pelas políticas dos navegadores.
+- A lista escolar continua salva. Clique em **Somente sites permitidos** para voltar a ela.
+
+---
+
+### 4. Como Cadastrar e Editar Sites Liberados
+Clique no botão **⚙️ Configurar Sites**:
+
+1. Marque os serviços que a turma poderá usar. Os serviços vêm marcados por padrão. Acrescente sites próprios, um por linha, se necessário:
    ```text
-   wikipedia.org
-   khanacademy.org
+   https://portal.minhaescola.edu.br/atividade/*
    moodle.minhaescola.edu.br
-   gov.br
    ```
-   *(Você também pode clicar no botão verde **🟢 Modelo de Prova** para preencher rapidamente).*
-3. Clique em **OK**.
-4. Selecione os computadores desejados e clique no botão **🔴 Bloquear Internet** (o botão ficará pressionado com o texto **Liberar Internet**).
-   - *O que acontece no aluno:* O aluno só conseguirá carregar os sites informados na lista. Se ele tentar acessar YouTube, redes sociais, jogos ou qualquer outro site, o navegador mostrará a página de bloqueio administrativo.
+2. Use **Restaurar padrão escolar** para marcar novamente todos os serviços incluídos por padrão.
+3. Clique em **OK**. Alunos já conectados recebem a alteração e os que conectarem depois recebem a lista atualizada.
+4. A lista fica salva no computador do professor e no aluno e não é apagada ao usar **Liberar Tudo** ou **Bloquear Tudo**.
 
 > [!TIP]
-> **Alteração em Tempo Real:** Se a turma já estiver bloqueada e você perceber que esqueceu de liberar um site (por exemplo, um site de notícias ou dicionário), basta clicar em **⚙️ Configurar Sites Liberados**, adicionar o endereço e clicar em **OK**. O Veyon Master atualizará todos os computadores que já estavam bloqueados automaticamente, sem precisar destravar e travar de novo!
+> **Alteração em Tempo Real:** Ao salvar, os alunos conectados recebem a nova lista. O modo **Somente sites permitidos** reaplica a política imediatamente. Em **Liberar Tudo** e **Bloquear Tudo**, a lista fica atualizada para a próxima vez que o professor selecionar o padrão.
 
 ---
 
-### 3. Como Liberar a Internet dos Alunos
-Ao final da atividade ou aula:
-1. Clique novamente no botão **Liberar Internet** (que desmarcará a opção).
-2. A navegação volta ao normal instantaneamente em todos os navegadores abertos.
-
----
-
-## 📝 Como Cadastrar os Sites no "Configurar Sites Liberados"
+## 📝 Recomendações para Cadastrar URLs
 
 Para garantir que o filtro funcione com perfeição, siga estas recomendações simples:
 
-- **Digite apenas o domínio:** Não é necessário colocar `https://` ou `www.`.
-  - ✅ **Certo:** `wikipedia.org` *(já libera automaticamente `www.wikipedia.org`, `pt.wikipedia.org`, etc.)*
-  - ✅ **Certo:** `moodle.minhaescola.edu.br`
-  - ❌ **Evite:** `https://www.wikipedia.org/wiki/Pagina_Principal`
-- **Sites com serviços associados (Google Forms / Moodle / Vídeos):**
+- **Domínio sem caminho:** `wikipedia.org` libera HTTP ou HTTPS no domínio e seus subdomínios.
+- **Endereço com caminho:** Use uma URL completa, por exemplo `https://portal.minhaescola.edu.br/atividade/*`, para limitar a liberação àquele caminho. O caminho diferencia maiúsculas e minúsculas.
+- A lista padrão dá acesso às ferramentas Google sem liberar a página de Pesquisa Google ou a navegação direta no YouTube. Acrescente esses serviços como sites adicionais se a atividade precisar deles.
+- **Sites com serviços associados (Google Forms / Moodle / Autenticação):**
   - Se você aplicar uma prova via **Google Forms**, além de `docs.google.com`, adicione também `accounts.google.com` (para login) e `gstatic.com` (para carregar imagens e estilos do formulário).
   - Se o Moodle da escola usar login institucional integrado (ex: `login.escola.edu.br`), lembre-se de listar tanto o Moodle quanto o domínio de autenticação.
 
@@ -118,7 +121,7 @@ Para garantir que o filtro funcione com perfeição, siga estas recomendações 
    - Instala a biblioteca `internetcontrol.dll` em `C:\Program Files\Veyon\plugins\`.
    - Oculta a tela do computador do próprio professor da grade de monitoramento (para evitar efeito de espelho infinito).
    - Reinicia o serviço do Veyon.
-5. Abra o **Veyon Master**. Os botões **Bloquear Internet** e **Configurar Sites Liberados** já estarão disponíveis na barra de ferramentas.
+5. Abra o **Veyon Master**. Os comandos de internet estarão disponíveis na barra de ferramentas.
 
 ---
 
@@ -127,12 +130,12 @@ Para garantir que o filtro funcione com perfeição, siga estas recomendações 
 Nos computadores dos alunos só é necessário instalar o arquivo uma única vez:
 
 1. Copie o arquivo **`instalar_aluno.bat`** e o **`internetcontrol.dll`** para o computador do aluno (ou acesse via compartilhamento de rede / pendrive).
-2. Clique com o botão direito em **`instalar_aluno.bat`** e selecione **"Executar como Administrador"**.
+2. Clique com o botão direito em **`instalar_aluno.bat`** e selecione **"Executar como Administrador"**. O script identifica a máquina como aluno para habilitar o modo padrão.
 3. O script instalará o plugin, registrará os módulos e reiniciará o serviço do aluno em segundos.
 4. Pronto! O computador do aluno já responderá imediatamente a todos os comandos do professor.
 
 > [!NOTE]
-> **Dica para Administradores de TI:** Em laboratórios com muitas máquinas, você pode distribuir o `internetcontrol.dll` copiando-o diretamente para `C:\Program Files\Veyon\plugins\` através de GPO (Diretiva de Grupo), PDQ Deploy, script de inicialização do Windows ou clonagem de imagem.
+> **Dica para Administradores de TI:** Se distribuir a DLL diretamente por GPO ou PDQ Deploy, grave também `HKLM\SOFTWARE\VeyonInternetControl\MachineRole` como `Student` em cada aluno e `Master` no computador do professor.
 
 ---
 
@@ -140,8 +143,8 @@ Nos computadores dos alunos só é necessário instalar o arquivo uma única vez
 
 ### ❓ E se faltar energia ou o professor esquecer a internet dos alunos bloqueada?
 O plugin possui mecanismos de proteção contra bloqueios travados:
-- **Ao reiniciar o PC do aluno:** Se o computador for reiniciado, o plugin detecta automaticamente se não há nenhum Veyon Master conectado ordenando o bloqueio e restaura a internet por segurança.
-- **Script de Liberação de Emergência:** Acompanha o projeto o arquivo **`liberar_internet_emergencia.bat`**. Caso precise liberar a internet de um aluno sem usar o Veyon Master, basta executar esse arquivo como Administrador no computador do aluno. Ele limpa todas as regras de firewall e políticas em 2 segundos.
+- **Ao reiniciar ou iniciar uma nova sessão:** O aluno volta ao modo **Somente sites permitidos**. As escolhas temporárias de liberar tudo ou bloquear tudo duram apenas naquela sessão do Windows.
+- **Script de Liberação de Emergência:** Execute **`liberar_internet_emergencia.bat`** como Administrador no aluno. Ele libera a sessão atual e, no próximo logon, o plugin volta ao padrão escolar.
 
 ### ❓ O Veyon vai travar ou parar de exibir a tela do aluno quando eu bloquear a internet?
 **Não.** O plugin foi projetado com prioridade para manter o Veyon 100% ativo. O bloqueio só atua sobre conexões de saída públicas (portas 80 e 443 para a internet). As redes locais privadas (faixas `192.168.x.x`, `10.x.x.x`, `172.16.x.x`) e as portas do Veyon (11100 e 11400) permanecem totalmente abertas.

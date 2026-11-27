@@ -43,6 +43,7 @@ if errorlevel 1 (
 )
 
 echo [3/4] Reiniciando servico Veyon...
+reg add "HKLM\SOFTWARE\VeyonInternetControl" /v MachineRole /t REG_SZ /d Master /f >nul 2>&1
 net start VeyonService >nul 2>&1
 "C:\Program Files\Veyon\veyon-cli.exe" config set Master/HideLocalComputer true >nul 2>&1
 "C:\Program Files\Veyon\veyon-cli.exe" config set Master/HideOwnSession true >nul 2>&1

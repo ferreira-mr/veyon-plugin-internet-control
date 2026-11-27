@@ -40,17 +40,23 @@ if (Test-Path $dllPath) {
     Write-Host "==> Sucesso! DLL gerada em: $dllPath" -ForegroundColor Green
     $size = (Get-Item $dllPath).Length / 1KB
     Write-Host ("Tamanho da DLL: {0:N2} KB" -f $size) -ForegroundColor Green
+    Copy-Item -Path $dllPath -Destination (Join-Path $PSScriptRoot "internetcontrol.dll") -Force
+    Write-Host "==> DLL da pasta do projeto sincronizada." -ForegroundColor Green
 
     if ($Deploy) {
         $targetDir = "C:\Program Files\Veyon\plugins"
         Write-Host "==> Instalando DLL em $targetDir..." -ForegroundColor Cyan
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if ($isAdmin) {
+            New-Item -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Force | Out-Null
+            New-ItemProperty -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Name MachineRole -Value 'Master' -PropertyType String -Force | Out-Null
             Copy-Item -Path $dllPath -Destination $targetDir -Force
             Write-Host "==> Plugin instalado em $targetDir\internetcontrol.dll com sucesso!" -ForegroundColor Green
         } else {
             try {
                 Copy-Item -Path $dllPath -Destination $targetDir -Force -ErrorAction Stop
+                New-Item -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Force | Out-Null
+                New-ItemProperty -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Name MachineRole -Value 'Master' -PropertyType String -Force | Out-Null
                 Write-Host "==> Plugin instalado em $targetDir\internetcontrol.dll com sucesso!" -ForegroundColor Green
             } catch {
                 Write-Warning "Permissão insuficiente para gravar em 'C:\Program Files\Veyon\plugins'."

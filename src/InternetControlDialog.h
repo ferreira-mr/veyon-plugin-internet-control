@@ -8,7 +8,9 @@
 
 #include <QDialog>
 #include <QStringList>
+#include <QVector>
 
+class QCheckBox;
 class QPlainTextEdit;
 
 class InternetControlDialog : public QDialog
@@ -20,15 +22,16 @@ public:
 	QStringList allowedUrls() const;
 
 	static QStringList loadAllowedUrls();
-	static void saveAllowedUrls(const QStringList& urls);
+	static QStringList defaultAllowedUrls();
+	static void saveConfiguration(const QStringList& serviceIds, const QStringList& customUrls);
 
 private Q_SLOTS:
 	void onSaveClicked();
-	void onClearClicked();
-	void onDefaultPresetClicked();
+	void onRestoreDefaultsClicked();
 
 private:
 	void setupUi();
 
 	QPlainTextEdit* m_allowedUrlsEdit;
+	QVector<QCheckBox*> m_serviceChecks;
 };

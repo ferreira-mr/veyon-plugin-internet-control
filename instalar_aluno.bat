@@ -43,6 +43,7 @@ if errorlevel 1 (
 )
 
 echo [3/3] Reiniciando servico Veyon...
+reg add "HKLM\SOFTWARE\VeyonInternetControl" /v MachineRole /t REG_SZ /d Student /f >nul 2>&1
 net start VeyonService >nul 2>&1
 
 echo.

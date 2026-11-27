@@ -33,6 +33,8 @@ if (-not (Test-Path $sourceDll)) {
 $destDir = "C:\Program Files\Veyon\plugins"
 Write-Host "[2/4] Copiando internetcontrol.dll para $destDir..." -ForegroundColor Yellow
 Copy-Item -Path $sourceDll -Destination (Join-Path $destDir "internetcontrol.dll") -Force
+New-Item -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SOFTWARE\VeyonInternetControl' -Name MachineRole -Value 'Master' -PropertyType String -Force | Out-Null
 
 Write-Host "[3/4] Reiniciando serviço e configurando ocultação do PC do professor..." -ForegroundColor Yellow
 Start-Service -Name "VeyonService" -ErrorAction SilentlyContinue
