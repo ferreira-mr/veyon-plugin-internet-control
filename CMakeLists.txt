@@ -43,6 +43,8 @@ add_library(internetcontrol SHARED
     src/InternetControlDialog.h
     src/platform/WindowsFirewallManager.cpp
     src/platform/WindowsFirewallManager.h
+    src/platform/WindowsAudioManager.cpp
+    src/platform/WindowsAudioManager.h
     src/platform/WindowsPolicyManager.cpp
     src/platform/WindowsPolicyManager.h
     src/resources/internetcontrol.qrc
@@ -69,6 +71,19 @@ target_link_libraries(internetcontrol PRIVATE
     ole32
     oleaut32
     dnsapi
+)
+
+add_executable(test_loader test_loader.cpp)
+target_include_directories(test_loader PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/deps/veyon/core/src
+    ${CMAKE_CURRENT_BINARY_DIR}
+)
+target_link_libraries(test_loader PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Network
+    veyon-core
 )
 
 set_target_properties(internetcontrol PROPERTIES

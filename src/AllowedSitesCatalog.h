@@ -21,6 +21,13 @@ inline const QVector<AllowedSiteService>& allowedSiteServices()
 {
 	static const QVector<AllowedSiteService> services = {
 		{
+			QStringLiteral("senai"), QStringLiteral("Portal SENAI-SP"),
+			{
+				QStringLiteral("https://www.sp.senai.br/*"),
+				QStringLiteral("*.sp.senai.br")
+			}
+		},
+		{
 			QStringLiteral("gemini"), QStringLiteral("Gemini"),
 			{
 				QStringLiteral("gemini.google.com"),

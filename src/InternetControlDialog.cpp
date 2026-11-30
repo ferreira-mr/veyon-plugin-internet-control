@@ -22,6 +22,7 @@ const QString s_settingsGroup = QStringLiteral("InternetControlPlugin");
 const QString s_selectedServicesKey = QStringLiteral("SelectedServices");
 const QString s_customUrlsKey = QStringLiteral("CustomUrls");
 const QString s_legacyAllowedUrlsKey = QStringLiteral("AllowedUrls");
+const QString s_senaiMigrationKey = QStringLiteral("SenaiPortalDefaultAdded");
 
 QStringList allServiceIds()
 {
@@ -74,11 +75,26 @@ QStringList customUrls(QSettings& settings)
 
 QStringList selectedServiceIds(QSettings& settings)
 {
+	QStringList ids;
 	if (!settings.contains(s_selectedServicesKey))
 	{
-		return allServiceIds();
+		ids = allServiceIds();
 	}
-	return settings.value(s_selectedServicesKey).toStringList();
+	else
+	{
+		ids = settings.value(s_selectedServicesKey).toStringList();
+	}
+	if (!settings.value(s_senaiMigrationKey, false).toBool())
+	{
+		if (!ids.contains(QStringLiteral("senai")))
+		{
+			ids.append(QStringLiteral("senai"));
+		}
+		settings.setValue(s_selectedServicesKey, ids);
+		settings.setValue(s_senaiMigrationKey, true);
+		settings.sync();
+	}
+	return ids;
 }
 
 } // namespace

@@ -34,21 +34,23 @@ O **InternetControl** foi desenvolvido para preencher exatamente essa lacuna:
 | 🌐 **Liberar Tudo** | Libera temporariamente todos os sites na sessão atual do aluno. No próximo logon, volta para Somente sites permitidos. |
 | 🚫 **Bloquear Tudo** | Bloqueia o acesso externo sem apagar a lista escolar salva. |
 | ⚙️ **Configurar Sites** | Permite marcar os serviços escolares e cadastrar endereços adicionais. A lista é sincronizada com os alunos quando conectam ao Master. |
-| 🌐 **Compatibilidade Universal** | Suporte total e rigoroso aos principais navegadores: **Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera e Opera GX**. |
+| 🌐 **Navegadores da sala** | Mantém **Microsoft Edge e Google Chrome**, remove navegadores adicionais registrados e aplica políticas obrigatórias aos dois navegadores permitidos. |
 | ⚡ **Atualização Instantânea** | Os navegadores abertos no aluno são atualizados na hora. O professor não precisa pedir para nenhum aluno fechar navegador. |
 | 🔄 **Restauração de Abas** | Ao reiniciar o navegador para aplicar o bloqueio ou liberação, as abas do aluno são preservadas (`--restore-last-session`). Nenhum trabalho escolar é perdido. |
 | 🔒 **Anti-Burla Rigoroso** | Desativa navegação anônima (*InPrivate*), neutraliza o *Startup Boost* do Edge, desativa protocolos de bypass (QUIC/HTTP3) e bloqueia perfis pessoais não autorizados. |
 | 🏫 **Preservação da Rede Local** | A comunicação entre o computador do professor e os alunos (portas 11100 e 11400), o compartilhamento de arquivos na rede da escola e impressoras locais **nunca são afetados**. |
 | ⚡ **Desbloqueio Imediato** | Ao clicar em Liberar, a internet é restaurada no aluno em menos de 10 milissegundos. |
+| 🔇 **Controle de áudio** | O aluno inicia cada sessão silenciado. O professor pode usar **Silenciar som** e **Liberar som** no Veyon Master. |
+| 🏫 **Perfil de sala** | O instalador oculta widgets, fixa a personalização do Windows, desativa o Bluetooth e restringe a execução de programas fora das pastas aprovadas pela TI. |
 
 ---
 
 ## 👨‍🏫 Guia de Uso para Professores (Docentes)
 
-Na barra superior do **Veyon Master**, você verá quatro comandos dedicados ao controle de internet:
+Na barra superior do **Veyon Master**, você verá quatro comandos de internet e dois de áudio:
 
 ```
-[ 🛡️ Somente sites permitidos ]   [ 🌐 Liberar Tudo ]   [ 🚫 Bloquear Tudo ]   [ ⚙️ Configurar Sites ]
+[ 🛡️ Somente sites permitidos ]   [ 🌐 Liberar Tudo ]   [ 🚫 Bloquear Tudo ]   [ 🔇 Silenciar som ]   [ 🔊 Liberar som ]   [ ⚙️ Configurar Sites ]
 ```
 
 ### 1. Somente sites permitidos
@@ -123,16 +125,40 @@ Para garantir que o filtro funcione com perfeição, siga estas recomendações 
    - Reinicia o serviço do Veyon.
 5. Abra o **Veyon Master**. Os comandos de internet estarão disponíveis na barra de ferramentas.
 
+Para usar **Silenciar som** e **Liberar som**, compile a versão 1.3 ou posterior e instale a nova DLL no Veyon Master e nos computadores dos alunos.
+
 ---
 
 ### B. Nos Computadores dos Alunos (Veyon Server)
 
 Nos computadores dos alunos só é necessário instalar o arquivo uma única vez:
 
-1. Copie o arquivo **`instalar_aluno.bat`** e o **`internetcontrol.dll`** para o computador do aluno (ou acesse via compartilhamento de rede / pendrive).
+1. Copie **`instalar_aluno.bat`**, **`perfil_sala_aluno.ps1`**, **`otimizar_desempenho_aluno.ps1`**, o **`internetcontrol.dll`** e a imagem `papel-de-parede` (JPEG ou PNG, com ou sem extensão) para o computador do aluno (ou acesse via compartilhamento de rede / pendrive).
 2. Clique com o botão direito em **`instalar_aluno.bat`** e selecione **"Executar como Administrador"**. O script identifica a máquina como aluno para habilitar o modo padrão.
 3. O script instalará o plugin, registrará os módulos e reiniciará o serviço do aluno em segundos.
 4. Pronto! O computador do aluno já responderá imediatamente a todos os comandos do professor.
+
+O script copia a imagem para `C:\ProgramData\VeyonClassroom`, para que ela continue disponível após remover a mídia de instalação. Sem uma imagem válida, as demais configurações são aplicadas, mas a área de trabalho e a tela de bloqueio não recebem a imagem padronizada. Confira o aviso no log.
+
+O perfil do aluno aplica políticas gerenciadas para extensões, temas e personalização do Chrome e Edge, define o SENAI como página inicial, desativa os widgets, bloqueia alterações no menu Iniciar, na barra de tarefas e nas páginas de personalização do Windows, aplica o plano de fundo fixo e desativa o Bluetooth e os dispositivos Bluetooth detectados. No Windows 11 22H2 ou posterior, oculta as Configurações Rápidas, incluindo os controles de brilho, Wi-Fi e volume. Restringe o Wi-Fi à rede `WIFI_CE368_SENAI`, remove os outros perfis salvos, configura a conexão automática, bloqueia a opção de desligar a conexão nas propriedades de rede e cria uma tarefa do sistema que tenta reconectar a cada 15 segundos. O brilho é definido ao máximo nos monitores compatíveis com WMI ou DDC/CI. O WMI é reaplicado em segundo plano pelo sistema; o DDC/CI é reaplicado por tarefas interativas nos perfis locais existentes. O esquema do ponteiro é restaurado ao padrão do Windows nos perfis de usuário e a política impede mudanças. A senha local não expira para contas locais ativas.
+
+O instalador remove navegadores adicionais reconhecidos nos registros de desinstalação e nos pacotes Appx de todos os perfis locais disponíveis, antes de ativar o AppLocker. O AppLocker salva a política local anterior e permite executáveis do Windows e de `Program Files`; programas e scripts fora desses diretórios são bloqueados para contas padrão. O Chrome e o Edge devem estar instalados para todos os usuários nos diretórios padrão de `Program Files`; sem eles, o AppLocker é adiado para evitar bloquear os navegadores. Instalações MSI não gerenciadas e instalação de pacotes Appx por contas padrão são bloqueadas, e a Microsoft Store fica oculta. A conta administrativa continua podendo fazer manutenção. Perfis de usuários já apagados e navegadores portáteis não registrados não podem ser desinstalados por uma entrada de desinstalação, mas o AppLocker bloqueia sua execução fora dos locais aprovados.
+
+O brilho depende do suporte do monitor e do driver ao controle WMI ou DDC/CI. Em monitores externos, DDC/CI precisa estar habilitado no menu físico do monitor; alguns equipamentos não expõem nenhum desses controles. A política de ponteiros usa o esquema padrão presente no perfil padrão do Windows. O Wi-Fi não pode ser mantido conectado se o rádio físico estiver desligado, o ponto de acesso estiver indisponível ou a senha da rede não estiver configurada.
+
+O instalador aplica o perfil completo automaticamente e chama também `otimizar_desempenho_aluno.ps1`. Esse segundo script desativa ofertas de configuração de conta pessoal do OneDrive e conteúdo promocional do Windows, preservando sincronização escolar, serviços e efeitos visuais. Para conferir os valores, execute como administrador `otimizar_desempenho_aluno.ps1 -Status`; para restaurar o backup criado por ele, use `otimizar_desempenho_aluno.ps1 -Restore`. A restauração do perfil principal não restaura esses valores de desempenho.
+
+Para operar apenas o Wi-Fi depois da instalação, execute o PowerShell como administrador na pasta do script com `-WifiMode Release` para liberar os filtros da sala e remover a tarefa de reconexão, `-WifiMode Forget` para apagar perfis salvos exceto a rede oficial ou `-WifiMode Status` para consultar redes, filtros, conexão atual, tarefas de reconexão/brilho e expiração de senha. Para remover também as políticas que impedem a alteração da conexão, use `-Restore`, que restaura todo o perfil da sala e remove as tarefas de brilho. Para outra rede, informe também `-Ssid "NOME_DA_REDE"`. A liberação remove os filtros WLAN configurados pelo perfil da sala.
+
+Favoritos, senhas e histórico já salvos são preservados; os alunos não podem editar favoritos. As extensões que já existem serão removidas quando o Chrome ou Edge for reaberto, e novas instalações ficam bloqueadas.
+
+Como o AppLocker permite tudo que já está em `Program Files`, faça primeiro a auditoria em uma estação piloto e confira se os programas ali instalados são aprovados pela TI. Políticas de domínio podem afetar a política efetiva da máquina. O script aplica os perfis locais atuais e o perfil padrão para novas contas; perfis de usuários já apagados não estão mais disponíveis para alteração.
+
+O script também bloqueia a instalação de aplicativos web iniciada pelos navegadores. Em estações locais sem domínio ou gerenciamento de dispositivos, o Edge pode ignorar a política de inicialização; os atalhos públicos abrem o portal SENAI. Para forçar também a página aberta na inicialização do Edge, a Microsoft exige que o Windows seja associado ao Active Directory/Microsoft Entra ou inscrito no gerenciamento de dispositivos.
+
+O bloqueio AppLocker é aplicado ao executar o instalador. Para observar tentativas de execução antes do bloqueio, execute `perfil_sala_aluno.ps1 -AuditOnly` como administrador em uma estação piloto. Esse modo ainda aplica as demais políticas e remove navegadores adicionais.
+
+Para restaurar os valores de registro, políticas, serviços, dispositivos Bluetooth, arquivo de fundo, brilho, regras locais do AppLocker e política de senha capturados na primeira aplicação, execute `perfil_sala_aluno.ps1 -Restore` como administrador. A restauração também remove os filtros WLAN e a tarefa de manutenção da sala. Navegadores removidos precisam ser instalados novamente. Reinicie a estação após aplicar ou restaurar; feche e reabra o Chrome e o Edge para recarregar as políticas. O log de aplicação e pendências fica em `C:\ProgramData\VeyonInternetControl\perfil_sala.log`.
 
 > [!NOTE]
 > **Dica para Administradores de TI:** Se distribuir a DLL diretamente por GPO ou PDQ Deploy, grave também `HKLM\SOFTWARE\VeyonInternetControl\MachineRole` como `Student` em cada aluno e `Master` no computador do professor.
@@ -145,6 +171,7 @@ Nos computadores dos alunos só é necessário instalar o arquivo uma única vez
 O plugin possui mecanismos de proteção contra bloqueios travados:
 - **Ao reiniciar ou iniciar uma nova sessão:** O aluno volta ao modo **Somente sites permitidos**. As escolhas temporárias de liberar tudo ou bloquear tudo duram apenas naquela sessão do Windows.
 - **Script de Liberação de Emergência:** Execute **`liberar_internet_emergencia.bat`** como Administrador no aluno. Ele libera a sessão atual e, no próximo logon, o plugin volta ao padrão escolar.
+- A liberação emergencial remove os filtros de internet do Veyon e mantém as políticas permanentes de navegadores e personalização da sala.
 
 ### ❓ O Veyon vai travar ou parar de exibir a tela do aluno quando eu bloquear a internet?
 **Não.** O plugin foi projetado com prioridade para manter o Veyon 100% ativo. O bloqueio só atua sobre conexões de saída públicas (portas 80 e 443 para a internet). As redes locais privadas (faixas `192.168.x.x`, `10.x.x.x`, `172.16.x.x`) e as portas do Veyon (11100 e 11400) permanecem totalmente abertas.

@@ -30,7 +30,8 @@ public:
 		StartBlock,
 		StopBlock,
 		SetMode,
-		UpdateAllowedUrls
+		UpdateAllowedUrls,
+		SetSoundMuted
 	};
 	Q_ENUM(Command)
 
@@ -45,7 +46,8 @@ public:
 	enum class Argument
 	{
 		AllowedUrls,
-		Mode
+		Mode,
+		SoundMuted
 	};
 	Q_ENUM(Argument)
 
@@ -59,7 +61,7 @@ public:
 
 	QVersionNumber version() const override
 	{
-		return QVersionNumber(1, 2);
+		return QVersionNumber(1, 3);
 	}
 
 	QString name() const override
@@ -110,6 +112,7 @@ private:
 	void initializeServerMode();
 	void checkInteractiveSession();
 	void updateAllowedUrls(const QStringList& allowedUrls);
+	void applySoundMuted(bool muted);
 	void trackMaster(VeyonMasterInterface& master);
 	void syncConnectedComputers();
 	static void runSerialized(const std::function<void()>& task);
@@ -121,14 +124,20 @@ private:
 	QStringList m_allowedUrls;
 	QString m_sessionIdentity;
 	QTimer* m_sessionTimer{nullptr};
+	QTimer* m_soundEnforcementTimer{nullptr};
 	QTimer* m_masterSyncTimer{nullptr};
 	QPointer<VeyonMasterInterface> m_master;
 	QSet<QString> m_syncedComputers;
 	QStringList m_masterAllowedUrls;
+	std::atomic_bool m_soundMuted{true};
+	std::atomic_bool m_soundTaskPending{false};
+	bool m_hasInteractiveSession{false};
 
 	const Feature m_blockTotalFeature;
 	const Feature m_blockWhitelistFeature;
 	const Feature m_allowAllFeature;
+	const Feature m_muteSoundFeature;
+	const Feature m_releaseSoundFeature;
 	const Feature m_configureFeature;
 	const FeatureList m_features;
 };

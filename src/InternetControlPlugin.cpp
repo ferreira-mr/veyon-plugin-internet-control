@@ -7,6 +7,7 @@
 #include "InternetControlPlugin.h"
 #include "InternetControlDialog.h"
 #include "InternetControlLog.h"
+#include "platform/WindowsAudioManager.h"
 #include "platform/WindowsFirewallManager.h"
 #include "platform/WindowsPolicyManager.h"
 
@@ -56,6 +57,18 @@ InternetControlPlugin::InternetControlPlugin(QObject* parent) :
 					  tr("Liberar Tudo"), {},
 					  tr("Libera temporariamente o acesso a todos os sites na sessão atual do aluno."),
 					  QStringLiteral(":/internetcontrol/icons/internet-blacklist.png")),
+	m_muteSoundFeature(QStringLiteral("ClassroomMuteSound"),
+					   Feature::Flag::Action | Feature::Flag::AllComponents,
+					   Feature::Uid("c91a7724-66e3-4df5-a269-02f9ee941fa1"),
+					   Feature::Uid(),
+					   tr("Silenciar som"), {},
+					   tr("Silencia as saídas de áudio dos computadores dos alunos."), QString()),
+	m_releaseSoundFeature(QStringLiteral("ClassroomReleaseSound"),
+						Feature::Flag::Action | Feature::Flag::AllComponents,
+						Feature::Uid("d204f0c1-8a10-4a1b-8e28-3c56d8c7fa82"),
+						Feature::Uid(),
+						tr("Liberar som"), {},
+						tr("Libera as saídas de áudio dos computadores dos alunos até o próximo logon."), QString()),
 	m_configureFeature(QStringLiteral("InternetConfigure"),
 					   Feature::Flag::Action | Feature::Flag::Master,
 					   Feature::Uid("ae2f4a5b-6c7d-8e9f-0a1b-2c3d4e5f6a7b"),
@@ -63,7 +76,8 @@ InternetControlPlugin::InternetControlPlugin(QObject* parent) :
 					   tr("Configurar Sites"), {},
 					   tr("Configura a lista de sites autorizados no modo Sites Permitidos."),
 					   QStringLiteral(":/internetcontrol/icons/internet-configure.png")),
-	m_features({ m_blockTotalFeature, m_blockWhitelistFeature, m_allowAllFeature, m_configureFeature })
+	m_features({ m_blockTotalFeature, m_blockWhitelistFeature, m_allowAllFeature,
+				 m_muteSoundFeature, m_releaseSoundFeature, m_configureFeature })
 {
 	InternetControlLog::write(QStringLiteral("InternetControlPlugin initialized in process PID %1 (%2)")
 							  .arg(QCoreApplication::applicationPid())
@@ -76,6 +90,15 @@ InternetControlPlugin::InternetControlPlugin(QObject* parent) :
 		m_sessionTimer->setInterval(5000);
 		connect(m_sessionTimer, &QTimer::timeout, this, &InternetControlPlugin::checkInteractiveSession);
 		m_sessionTimer->start();
+		m_soundEnforcementTimer = new QTimer(this);
+		m_soundEnforcementTimer->setInterval(2000);
+		connect(m_soundEnforcementTimer, &QTimer::timeout, this, [this]() {
+			if (m_soundMuted.load(std::memory_order_relaxed) && m_hasInteractiveSession)
+			{
+				runSerialized([]() { WindowsAudioManager::setOutputMuted(true); });
+			}
+		});
+		m_soundEnforcementTimer->start();
 	}
 }
 
@@ -127,6 +150,15 @@ void InternetControlPlugin::initializeServerMode()
 		return;
 	}
 
+	// Cache this before applySoundMuted() writes SessionIdentity. Otherwise a
+	// new logon would look like the previous session when we restore internet mode.
+	const bool sameSession = state.value(QStringLiteral("SessionIdentity")).toString() == sessionId;
+	m_hasInteractiveSession = true;
+	m_sessionIdentity = sessionId;
+	applySoundMuted(sameSession
+					? state.value(QStringLiteral("SoundMuted"), 1).toInt() != 0
+					: true);
+
 	if (state.value(QStringLiteral("EmergencyUnblock"), 0).toInt() == 1)
 	{
 		state.remove(QStringLiteral("EmergencyUnblock"));
@@ -158,7 +190,6 @@ void InternetControlPlugin::initializeServerMode()
 		state.sync();
 	}
 
-	const bool sameSession = state.value(QStringLiteral("SessionIdentity")).toString() == sessionId;
 	const auto savedMode = state.value(QStringLiteral("Mode"), static_cast<int>(InternetMode::AllowedSites)).toInt();
 	const auto mode = sameSession && savedMode >= static_cast<int>(InternetMode::AllowedSites) &&
 			savedMode <= static_cast<int>(InternetMode::BlockAll)
@@ -174,6 +205,7 @@ void InternetControlPlugin::checkInteractiveSession()
 	const auto sessionId = currentSessionIdentity();
 	if (sessionId.isEmpty())
 	{
+		m_hasInteractiveSession = false;
 		return;
 	}
 	if (m_sessionIdentity.isEmpty())
@@ -265,6 +297,39 @@ void InternetControlPlugin::updateAllowedUrls(const QStringList& allowedUrls)
 	}
 }
 
+void InternetControlPlugin::applySoundMuted(bool muted)
+{
+	if (!isServerProcess() || !isStudentMachine())
+	{
+		return;
+	}
+
+	m_soundMuted.store(muted, std::memory_order_relaxed);
+	QSettings state(s_stateKey, QSettings::NativeFormat);
+	state.setValue(QStringLiteral("SoundMuted"), muted ? 1 : 0);
+	state.setValue(QStringLiteral("SessionIdentity"), m_sessionIdentity);
+	state.sync();
+
+	if (m_soundTaskPending.exchange(true, std::memory_order_acq_rel))
+	{
+		return;
+	}
+
+	runSerialized([this]() {
+		while (true)
+		{
+			const bool desiredMuted = m_soundMuted.load(std::memory_order_relaxed);
+			WindowsAudioManager::setOutputMuted(desiredMuted);
+			m_soundTaskPending.store(false, std::memory_order_release);
+			if (desiredMuted == m_soundMuted.load(std::memory_order_relaxed) ||
+				m_soundTaskPending.exchange(true, std::memory_order_acq_rel))
+			{
+				break;
+			}
+		}
+	});
+}
+
 void InternetControlPlugin::trackMaster(VeyonMasterInterface& master)
 {
 	if (m_master != &master)
@@ -338,6 +403,13 @@ bool InternetControlPlugin::startFeature(VeyonMasterInterface& master, const Fea
 		? master.filteredComputerControlInterfaces()
 		: computerControlInterfaces;
 
+	if (feature == m_muteSoundFeature || feature == m_releaseSoundFeature)
+	{
+		QVariantMap args;
+		args.insert(argToString(Argument::SoundMuted), feature == m_muteSoundFeature);
+		return controlFeature(feature.uid(), Operation::Start, args, targetInterfaces);
+	}
+
 	if (feature == m_blockTotalFeature)
 	{
 		InternetControlLog::write(QStringLiteral("Master: startFeature Bloqueio Total for %1 computers")
@@ -408,6 +480,17 @@ bool InternetControlPlugin::controlFeature(Feature::Uid featureUid, Operation op
 							  .arg(targets.size())
 							  .arg(targets.join(QStringLiteral(", "))));
 
+	if (featureUid == m_muteSoundFeature.uid() || featureUid == m_releaseSoundFeature.uid())
+	{
+		if (operation == Operation::Start)
+		{
+			const bool muted = featureUid == m_muteSoundFeature.uid();
+			sendFeatureMessage(FeatureMessage{featureUid, Command::SetSoundMuted}
+							   .addArgument(Argument::SoundMuted, muted), computerControlInterfaces);
+		}
+		return true;
+	}
+
 	if (featureUid == m_blockTotalFeature.uid() || featureUid == m_blockWhitelistFeature.uid() ||
 		featureUid == m_allowAllFeature.uid())
 	{
@@ -453,6 +536,14 @@ bool InternetControlPlugin::handleFeatureMessage(VeyonServerInterface& server,
 	InternetControlLog::write(QStringLiteral("VeyonServer: Received feature message for %1, command=%2")
 							  .arg(message.featureUid().toString())
 							  .arg(static_cast<int>(message.command<Command>())));
+
+	if ((message.featureUid() == m_muteSoundFeature.uid() ||
+		 message.featureUid() == m_releaseSoundFeature.uid()) &&
+		message.command<Command>() == Command::SetSoundMuted)
+	{
+		applySoundMuted(message.argument(Argument::SoundMuted).toBool());
+		return true;
+	}
 
 	if (message.featureUid() == m_blockTotalFeature.uid() ||
 		message.featureUid() == m_blockWhitelistFeature.uid() ||

@@ -4,6 +4,7 @@
 #include <QJsonDocument>
 #include <cstdio>
 #include "PluginInterface.h"
+#include "FeatureProviderInterface.h"
 
 #include <windows.h>
 
@@ -19,12 +20,33 @@ int main(int argc, char** argv) {
     fprintf(stderr, "Instance pointer: %p\n", (void*)obj);
     if (!obj) {
         fprintf(stderr, "Error string: %s\n", loader.errorString().toUtf8().constData());
-    } else {
-        auto iface = qobject_cast<PluginInterface*>(obj);
-        fprintf(stderr, "PluginInterface pointer: %p\n", (void*)iface);
-        if (iface) {
-            fprintf(stderr, "Plugin name: %s\n", iface->name().toUtf8().constData());
-        }
+        return 1;
     }
+
+    auto iface = qobject_cast<PluginInterface*>(obj);
+    fprintf(stderr, "PluginInterface pointer: %p\n", (void*)iface);
+    if (!iface || iface->name() != QStringLiteral("InternetControl")) {
+        fprintf(stderr, "ERROR: InternetControl plugin interface unavailable\n");
+        return 2;
+    }
+    fprintf(stderr, "Plugin name: %s\n", iface->name().toUtf8().constData());
+    auto featureProvider = qobject_cast<FeatureProviderInterface*>(obj);
+    if (!featureProvider) {
+        fprintf(stderr, "ERROR: FeatureProviderInterface unavailable\n");
+        return 3;
+    }
+    bool hasMute = false;
+    bool hasRelease = false;
+    for (const auto& feature : featureProvider->featureList()) {
+        const auto featureName = feature.name();
+        fprintf(stderr, "Feature: %s\n", featureName.toUtf8().constData());
+        hasMute = hasMute || featureName == QStringLiteral("ClassroomMuteSound");
+        hasRelease = hasRelease || featureName == QStringLiteral("ClassroomReleaseSound");
+    }
+    if (!hasMute || !hasRelease) {
+        fprintf(stderr, "ERROR: classroom audio features missing\n");
+        return 4;
+    }
+    fprintf(stderr, "Classroom audio features: available\n");
     return 0;
 }

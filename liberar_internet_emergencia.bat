@@ -82,7 +82,7 @@ for %%R in (64 32) do (
             reg delete "HKLM\SOFTWARE\Policies\%%~K\%%L" /f /reg:%%R >nul 2>&1
             reg delete "HKCU\SOFTWARE\Policies\%%~K\%%L" /f /reg:%%R >nul 2>&1
         )
-        for %%V in (StartupBoostEnabled BackgroundModeEnabled GuidedSwitchEnabled ImplicitSignInEnabled NonMicrosoftAccountSignInEnabled BrowserAddProfileEnabled BrowserGuestModeEnabled InPrivateModeAvailability IncognitoModeAvailability QuicAllowed BuiltInDnsClientEnabled BrowserSignin NonRemovableProfileEnabled) do (
+        for %%V in (InPrivateModeAvailability IncognitoModeAvailability QuicAllowed BuiltInDnsClientEnabled) do (
             reg delete "HKLM\SOFTWARE\Policies\%%~K" /v %%V /f /reg:%%R >nul 2>&1
             reg delete "HKCU\SOFTWARE\Policies\%%~K" /v %%V /f /reg:%%R >nul 2>&1
         )
@@ -99,7 +99,7 @@ for /f "delims=" %%U in ('reg query HKU 2^>nul ^| findstr /I "S-1-5-21-" ^| find
             for %%L in (URLBlocklist URLBlacklist URLAllowlist URLWhitelist) do (
                 reg delete "%%U\SOFTWARE\Policies\%%~K\%%L" /f /reg:%%R >nul 2>&1
             )
-            for %%V in (StartupBoostEnabled BackgroundModeEnabled GuidedSwitchEnabled ImplicitSignInEnabled NonMicrosoftAccountSignInEnabled BrowserAddProfileEnabled BrowserGuestModeEnabled InPrivateModeAvailability IncognitoModeAvailability QuicAllowed BuiltInDnsClientEnabled BrowserSignin NonRemovableProfileEnabled) do (
+            for %%V in (InPrivateModeAvailability IncognitoModeAvailability QuicAllowed BuiltInDnsClientEnabled) do (
                 reg delete "%%U\SOFTWARE\Policies\%%~K" /v %%V /f /reg:%%R >nul 2>&1
             )
         )
@@ -528,19 +528,10 @@ $chromiumRoots = @(
 )
 $listSubkeys = @('URLBlocklist', 'URLBlacklist', 'URLAllowlist', 'URLWhitelist')
 $policyDwords = @(
-    'StartupBoostEnabled',
-    'BackgroundModeEnabled',
-    'GuidedSwitchEnabled',
-    'ImplicitSignInEnabled',
-    'NonMicrosoftAccountSignInEnabled',
-    'BrowserAddProfileEnabled',
-    'BrowserGuestModeEnabled',
     'InPrivateModeAvailability',
     'IncognitoModeAvailability',
     'QuicAllowed',
-    'BuiltInDnsClientEnabled',
-    'BrowserSignin',
-    'NonRemovableProfileEnabled'
+    'BuiltInDnsClientEnabled'
 )
 
 $stats = @{

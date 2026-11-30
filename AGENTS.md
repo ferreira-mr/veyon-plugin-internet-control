@@ -15,6 +15,8 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
                       |  - InternetBlockWhitelist   |
                       |  - InternetAllowAll         |
                       |  - InternetConfigure        |
+                      |  - ClassroomMuteSound       |
+                      |  - ClassroomReleaseSound    |
                       +--------------+--------------+
                                      |
                        Feature::Uid Network Messages
@@ -46,6 +48,8 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
   - `InternetBlockWhitelist` (`8c0d2e3f-4a5b-6c7d-8e9f-0a1b2c3d4e5f`): Action applying the editable service catalog and custom URL filters.
   - `InternetAllowAll` (`bf3c5d6e-7f80-4a91-b2c3-d4e5f6071829`): Action that releases all sites for the current Windows logon session.
   - `InternetConfigure` (`ae2f4a5b-6c7d-8e9f-0a1b-2c3d4e5f6a7b`): Action feature opening the teacher configuration dialog.
+  - `ClassroomMuteSound` (`c91a7724-66e3-4df5-a269-02f9ee941fa1`): Action that mutes active student audio outputs.
+  - `ClassroomReleaseSound` (`d204f0c1-8a10-4a1b-8e28-3c56d8c7fa82`): Action that releases student audio outputs until the next logon.
 - **Build Toolchain:** MSYS2 MINGW64 (`g++`, `cmake`, `ninja`, Qt6). **Never use MSVC**; Veyon Windows binaries are built with MinGW GCC and are ABI-incompatible with MSVC.
 - **Verification Tools:**
   - `find_missing_proc.exe`: Verifies PE import table of `internetcontrol.dll` against `veyon-core.dll` and system DLLs.
@@ -63,6 +67,8 @@ c:\Projetos\plugin-veyon\
 ├── README.md                       # Teacher-facing user guide & documentation
 ├── instalar_plugin.bat             # Master installer (copies DLL, sets Master configs, restarts service)
 ├── instalar_aluno.bat              # Student installer (stops Veyon, handles in-use DLL rename, starts service)
+├── perfil_sala_aluno.ps1            # Applies classroom browser, Windows, Bluetooth, and application policies
+├── otimizar_desempenho_aluno.ps1    # Disables consumer prompts without changing school sync or visual effects
 ├── liberar_internet_emergencia.bat # Standalone emergency unblock script (firewall + registry cleanup)
 ├── find_missing_proc.cpp/.exe      # Dependency checker for Win32 & Qt imports
 ├── test_loader.cpp/.exe            # Qt plugin verification runner
@@ -73,6 +79,7 @@ c:\Projetos\plugin-veyon\
     ├── InternetControlLog.h            # Atomic file logging to ProgramData\VeyonInternetControl\internetcontrol.log
     ├── platform/
     │   ├── WindowsFirewallManager.h/.cpp # INetFwPolicy2 COM rules and TCP table reset
+    │   ├── WindowsAudioManager.h/.cpp    # Core Audio mute control for active render endpoints
     │   └── WindowsPolicyManager.h/.cpp   # Registry policies, Edge hardening, browser restart logic
     └── resources/                      # Plugin icons (internet-block, internet-configure, internet-whitelist)
 ```
@@ -128,6 +135,10 @@ c:\Projetos\plugin-veyon\
 - Never run heavy Win32 or COM operations synchronously on the main thread of `veyon-server.exe` as this will freeze the Veyon VNC/RFB frame pipeline.
 - An atomic generation counter `s_taskGeneration` ensures that direct transitions between modes (e.g., Total Block directly to Whitelist Mode) cancel superseded background browser restart operations without double-restarting user browsers.
 - Student installs set `MachineRole=Student`; only that role applies the default allowlist automatically. The selected mode is stored against the interactive logon token and resets to the allowed-site catalog for a new Windows logon.
+- `perfil_sala_aluno.ps1` applies machine and user policies independently of InternetControl mode, writing supported settings to both registry views and targeting loaded/offline profiles plus the default profile. It adds the SENAI-SP portal to existing teacher allowlists once, then allows teachers to change that selection. Its first run snapshots registry values, service/device state, wallpaper file and local AppLocker policy for `-Restore`. Browser uninstallations require separate reinstall.
+- The student profile's scheduled Wi-Fi and brightness scripts live in ACL-protected `%OSDRIVE%\ProgramData\VeyonClassroom`; keep an AppLocker Script allow rule for that exact directory. WMI brightness is maintained by a SYSTEM task, and DDC/CI brightness by interactive tasks for existing local user profiles. Keep both separate from the Wi-Fi release operation so releasing WLAN filters does not stop brightness enforcement.
+- `otimizar_desempenho_aluno.ps1` has its own registry backup and `-Restore`; do not fold its restoration into the main classroom-profile backup. It must preserve OneDrive school sync and Windows visual effects.
+- Student audio is muted at each interactive logon and reasserted while muted. Teacher release lasts through the current logon and is independent of internet mode.
 - Master actions do not depend on Veyon's designated mode state. Stopping unrelated Veyon features or closing Veyon Master must not change the student's internet mode.
 
 ---
