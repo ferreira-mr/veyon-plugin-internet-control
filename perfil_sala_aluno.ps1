@@ -358,8 +358,25 @@ function Remove-OtherWifiProfiles {
 
 function Set-ClassroomWifiFilter {
     Remove-OtherWifiProfiles
-    & netsh.exe wlan add filter permission=allow "ssid=$Ssid" networktype=infrastructure | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-ProfileLog "Falha ao permitir a rede Wi-Fi '$Ssid'." 'ERROR'; return }
+
+    # Remover as regras do perfil antes de recriá-las torna a aplicação repetível.
+    & netsh.exe wlan delete filter permission=allow "ssid=$Ssid" networktype=infrastructure *> $null
+    & netsh.exe wlan delete filter permission=denyall networktype=infrastructure *> $null
+    & netsh.exe wlan delete filter permission=denyall networktype=adhoc *> $null
+
+    $AllowFilterOutput = @()
+    $AllowFilterExitCode = 1
+    try {
+        $AllowFilterOutput = @(& netsh.exe wlan add filter permission=allow "ssid=$Ssid" networktype=infrastructure 2>&1)
+        $AllowFilterExitCode = $LASTEXITCODE
+    }
+    catch { $AllowFilterOutput = @($_.Exception.Message) }
+    if ($AllowFilterExitCode -ne 0) {
+        $AllowFilterDetails = ($AllowFilterOutput | ForEach-Object { $_.ToString() }) -join ' '
+        if ($AllowFilterDetails) { $AllowFilterDetails = ": $AllowFilterDetails" }
+        Write-ProfileLog "Falha ao permitir a rede Wi-Fi '$Ssid'$AllowFilterDetails" 'ERROR'
+        return
+    }
     & netsh.exe wlan add filter permission=denyall networktype=infrastructure | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-ProfileLog 'Falha ao bloquear redes Wi-Fi de infraestrutura.' 'ERROR'; return }
     & netsh.exe wlan add filter permission=denyall networktype=adhoc | Out-Null
@@ -983,7 +1000,7 @@ function Restore-ProfileSettings {
 
     if (Test-Path -LiteralPath $ServiceBackupPath) {
         $SavedServices = Get-Content -LiteralPath $ServiceBackupPath -Raw | ConvertFrom-Json
-        foreach ($Name in @('AppIDSvc', 'bthserv', 'WlanSvc')) {
+        foreach ($Name in @('bthserv', 'WlanSvc')) {
             $Saved = $SavedServices.$Name
             if (-not $Saved) { continue }
             try {
@@ -1151,9 +1168,17 @@ function Apply-PoliciesToAllProfiles {
 
         $MountName = 'VeyonClassroom_' + [Guid]::NewGuid().ToString('N')
         $HiveFile = Join-Path $ProfilePath 'NTUSER.DAT'
-        & reg.exe load "HKU\$MountName" "$HiveFile" *> $null
-        if ($LASTEXITCODE -ne 0) {
-            Write-ProfileLog "Perfil offline indisponível para políticas por usuário: $ProfilePath" 'WARN'
+        $LoadOutput = @()
+        $LoadExitCode = 1
+        try {
+            $LoadOutput = @(& reg.exe load "HKU\$MountName" "$HiveFile" 2>&1 | ForEach-Object { $_.ToString() })
+            $LoadExitCode = $LASTEXITCODE
+        }
+        catch { $LoadOutput = @($_.Exception.Message) }
+        if ($LoadExitCode -ne 0) {
+            $LoadDetails = ($LoadOutput -join ' ').Trim()
+            if ($LoadDetails) { $LoadDetails = " ($LoadDetails)" }
+            Write-ProfileLog "Perfil offline não carregado; pode estar em uso e será ignorado: $ProfilePath$LoadDetails" 'WARN'
             continue
         }
 
@@ -1175,8 +1200,14 @@ function Apply-PoliciesToAllProfiles {
     $DefaultHive = Join-Path $env:SystemDrive 'Users\Default\NTUSER.DAT'
     if (Test-Path -LiteralPath $DefaultHive -PathType Leaf) {
         $MountName = 'VeyonClassroom_Default_' + [Guid]::NewGuid().ToString('N')
-        & reg.exe load "HKU\$MountName" "$DefaultHive" *> $null
-        if ($LASTEXITCODE -eq 0) {
+        $LoadOutput = @()
+        $LoadExitCode = 1
+        try {
+            $LoadOutput = @(& reg.exe load "HKU\$MountName" "$DefaultHive" 2>&1 | ForEach-Object { $_.ToString() })
+            $LoadExitCode = $LASTEXITCODE
+        }
+        catch { $LoadOutput = @($_.Exception.Message) }
+        if ($LoadExitCode -eq 0) {
             try {
                 Set-UserProfilePolicy -HiveRoot "Registry::HKEY_USERS\$MountName" -IdentityKind Default -IdentityValue 'Default'
             }
@@ -1191,7 +1222,9 @@ function Apply-PoliciesToAllProfiles {
             }
         }
         else {
-            Write-ProfileLog 'Perfil padrão indisponível para políticas por usuário. As políticas do computador continuam ativas.' 'WARN'
+            $LoadDetails = ($LoadOutput -join ' ').Trim()
+            if ($LoadDetails) { $LoadDetails = " ($LoadDetails)" }
+            Write-ProfileLog "Perfil padrão não carregado; políticas para novas contas foram ignoradas$LoadDetails" 'WARN'
         }
     }
 }
@@ -1347,7 +1380,10 @@ function Set-ComputerPolicies {
     catch {
         Write-ProfileLog "A política de feeds do computador não pôde ser gravada e foi ignorada: $($_.Exception.Message)" 'WARN'
     }
-    Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Dsh' -Name AllowNewsAndInterests -Value 0
+    try {
+        Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Dsh' -Name AllowNewsAndInterests -Value 0
+    }
+    catch { Write-ProfileLog "A política de widgets/news não pôde ser gravada e foi ignorada: $($_.Exception.Message)" 'WARN' }
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Appx' -Name BlockNonAdminUserInstall -Value 1
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Installer' -Name DisableMSI -Value 1
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\WindowsStore' -Name RemoveWindowsStore -Value 1
@@ -1420,14 +1456,11 @@ function New-SenaiBrowserShortcuts {
 }
 
 function Set-AppLockerBaseline {
-    $AppIdService = Get-Service -Name AppIDSvc -ErrorAction SilentlyContinue
-    if (-not $AppIdService) {
-        Write-ProfileLog 'AppLocker não está disponível nesta edição do Windows.' 'ERROR'
+    if (-not (Get-Command Get-AppLockerPolicy -ErrorAction SilentlyContinue) -or -not (Get-Command Set-AppLockerPolicy -ErrorAction SilentlyContinue)) {
+        Write-ProfileLog 'Os cmdlets do AppLocker não estão disponíveis; nenhuma regra de execução foi criada.' 'WARN'
         return
     }
 
-    Save-ServiceState -Name AppIDSvc
-    Save-OriginalRegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\AppIDSvc' -Name Start
     if (-not (Test-Path -LiteralPath $AppLockerBackupPath)) {
         try {
             Get-AppLockerPolicy -Local -Xml -ErrorAction Stop | Set-Content -LiteralPath $AppLockerBackupPath -Encoding UTF8
@@ -1444,65 +1477,19 @@ function Set-AppLockerBaseline {
         return
     }
 
-    $Enforcement = if ($AuditOnly) { 'AuditOnly' } else { 'Enabled' }
-    $ProgramRules = [System.Collections.Generic.List[string]]::new()
-    $ProgramScriptRules = [System.Collections.Generic.List[string]]::new()
-    foreach ($Directory in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }) {
-        $RuleId = [Guid]::NewGuid().ToString()
-        $RuleName = [Security.SecurityElement]::Escape("Aplicativos instalados em $Directory")
-        $RulePath = [Security.SecurityElement]::Escape((Join-Path $Directory '*'))
-        $ProgramRules.Add("    <FilePathRule Id=`"$RuleId`" Name=`"$RuleName`" Description=`"Permite aplicativos instalados para todos os usuários`" UserOrGroupSid=`"S-1-1-0`" Action=`"Allow`"><Conditions><FilePathCondition Path=`"$RulePath`" /></Conditions></FilePathRule>")
-
-        $RuleId = [Guid]::NewGuid().ToString()
-        $RuleName = [Security.SecurityElement]::Escape("Scripts de aplicativos instalados em $Directory")
-        $RulePath = [Security.SecurityElement]::Escape((Join-Path $Directory '*'))
-        $ProgramScriptRules.Add("    <FilePathRule Id=`"$RuleId`" Name=`"$RuleName`" Description=`"Permite scripts de aplicativos instalados para todos os usuários`" UserOrGroupSid=`"S-1-1-0`" Action=`"Allow`"><Conditions><FilePathCondition Path=`"$RulePath`" /></Conditions></FilePathRule>")
-    }
-
     $PolicyXml = @"
 <AppLockerPolicy Version="1">
-  <RuleCollection Type="Exe" EnforcementMode="$Enforcement">
-    <FilePathRule Id="e04699e0-2630-4a7c-87b8-34a6619e41df" Name="Bloqueia executáveis temporários do Windows para alunos" Description="Impede executar programas em Windows Temp" UserOrGroupSid="S-1-5-32-545" Action="Deny"><Conditions><FilePathCondition Path="%WINDIR%\Temp\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="a9e8db6a-b2bf-4dd0-8c8a-7d82f92587aa" Name="Executáveis do Windows" Description="Permite binários fornecidos pelo Windows" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%WINDIR%\*" /></Conditions></FilePathRule>
-$($ProgramRules -join "`n")
-    <FilePathRule Id="b8e31ed1-139a-43c9-8e0e-a2c31e525bcc" Name="Administradores" Description="Permite manutenção administrativa" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
-  </RuleCollection>
-  <RuleCollection Type="Script" EnforcementMode="$Enforcement">
-    <FilePathRule Id="e1474f2d-c787-4bbd-9b89-c953a511c083" Name="Bloqueia scripts temporários do Windows para alunos" Description="Impede executar scripts em Windows Temp" UserOrGroupSid="S-1-5-32-545" Action="Deny"><Conditions><FilePathCondition Path="%WINDIR%\Temp\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="f78a689c-552f-4dc6-bbbb-71a16f08a922" Name="Scripts do Windows" Description="Permite scripts do Windows" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%WINDIR%\*" /></Conditions></FilePathRule>
-$($ProgramScriptRules -join "`n")
-    <FilePathRule Id="0f335ca5-464e-4b3f-aa96-d5a0bcbf6277" Name="Scripts protegidos do perfil da sala" Description="Permite as tarefas agendadas protegidas de manutenção de rede e brilho" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%OSDRIVE%\ProgramData\VeyonClassroom\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="2171530c-40c6-46df-a02d-d14182bfa0e8" Name="Scripts de administradores" Description="Permite scripts administrativos" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
-  </RuleCollection>
-  <RuleCollection Type="Msi" EnforcementMode="$Enforcement">
-    <FilePathRule Id="23e32715-cbec-46bc-aadf-ae3f6ad9377a" Name="MSI para administradores" Description="Permite instalação e manutenção MSI por administradores" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
-    <FilePathRule Id="08ab70d6-4fa1-47fd-b974-31b6de4a10c0" Name="MSI para o sistema" Description="Permite instalação e manutenção MSI pelo Windows" UserOrGroupSid="S-1-5-18" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
-  </RuleCollection>
-  <RuleCollection Type="Appx" EnforcementMode="$Enforcement">
-    <FilePublisherRule Id="a0eaee4b-fc5d-43e8-98cf-eae27fc9ea11" Name="Aplicativos empacotados instalados" Description="Permite aplicativos empacotados assinados de todos os fornecedores" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>
-    <FilePublisherRule Id="a2c73a6e-76a6-4fc2-8c26-52b5b3c4fe2a" Name="Aplicativos empacotados para administradores" Description="Permite manutenção administrativa de aplicativos empacotados" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>
-  </RuleCollection>
+  <RuleCollection Type="Exe" EnforcementMode="NotConfigured" />
+  <RuleCollection Type="Script" EnforcementMode="NotConfigured" />
+  <RuleCollection Type="Msi" EnforcementMode="NotConfigured" />
+  <RuleCollection Type="Appx" EnforcementMode="NotConfigured" />
 </AppLockerPolicy>
 "@
-
     $PolicyFile = Join-Path $env:TEMP 'VeyonClassroom-AppLocker.xml'
     Set-Content -LiteralPath $PolicyFile -Value $PolicyXml -Encoding UTF8
     try {
-        try {
-            Set-Service -Name AppIDSvc -StartupType Automatic -ErrorAction Stop
-        }
-        catch {
-            Write-ProfileLog "Não foi possível alterar a inicialização do serviço AppIDSvc: $($_.Exception.Message)" 'WARN'
-        }
-        try {
-            Start-Service -Name AppIDSvc -ErrorAction Stop
-        }
-        catch {
-            Write-ProfileLog "Não foi possível iniciar o serviço AppIDSvc: $($_.Exception.Message)" 'WARN'
-        }
         Set-AppLockerPolicy -XmlPolicy $PolicyFile -ErrorAction Stop
-        $Mode = if ($AuditOnly) { 'auditoria' } else { 'bloqueio' }
-        Write-ProfileLog "AppLocker aplicado em modo $Mode. Alunos podem executar Windows, aplicativos em Program Files e pacotes assinados já instalados; programas fora desses locais e instalações MSI por contas padrão ficam bloqueados."
+        Write-ProfileLog 'Regras locais de execução do AppLocker removidas. O acesso a aplicativos é controlado pelas permissões de instalação do Windows.'
     }
     catch { Write-ProfileLog "Falha ao aplicar a política AppLocker: $($_.Exception.Message)" 'ERROR' }
     finally { Remove-Item -LiteralPath $PolicyFile -Force -ErrorAction SilentlyContinue }
@@ -1583,8 +1570,11 @@ try {
             Write-ProfileLog "Imagem de fundo inválida ou inacessível em $($Candidates[0]): $($_.Exception.GetType().FullName) - $($_.Exception.Message)" 'ERROR'
         }
     }
+    elseif ($Candidates.Count -eq 0) {
+        Write-ProfileLog 'Nenhuma imagem de fundo foi fornecida; mantendo o plano de fundo atual.' 'WARN'
+    }
     else {
-        Write-ProfileLog 'Adicione exatamente um arquivo papel-de-parede (JPEG/PNG) ou papel-de-parede.jpg, .jpeg ou .png ao lado do script para fixar as imagens do Windows.' 'ERROR'
+        Write-ProfileLog 'Mais de uma imagem de fundo foi encontrada; mantendo o plano de fundo atual.' 'ERROR'
     }
 
     $ProfileSteps = @(
