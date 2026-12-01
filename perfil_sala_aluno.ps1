@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$AuditOnly,
     [switch]$Restore,
     [ValidateSet('Apply', 'Release', 'Forget', 'Status')][string]$WifiMode = 'Apply',
@@ -386,6 +386,87 @@ function Set-ClassroomWifiFilter {
     catch { Write-ProfileLog "Falha ao preparar conexão e reconexão automática do Wi-Fi: $($_.Exception.Message)" 'ERROR' }
 }
 
+$WifiRadioInteropSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct VeyonWlanInterfaceInfo
+{
+    public Guid InterfaceGuid;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Description;
+    public uint State;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct VeyonWlanPhyRadioState
+{
+    public uint PhyIndex;
+    public int SoftwareRadioState;
+    public int HardwareRadioState;
+}
+
+public static class VeyonClassroomWifiRadio
+{
+    [DllImport("wlanapi.dll")]
+    private static extern uint WlanOpenHandle(uint clientVersion, IntPtr reserved, out uint negotiatedVersion, out IntPtr clientHandle);
+    [DllImport("wlanapi.dll")]
+    private static extern uint WlanEnumInterfaces(IntPtr clientHandle, IntPtr reserved, out IntPtr interfaceList);
+    [DllImport("wlanapi.dll")]
+    private static extern uint WlanQueryInterface(IntPtr clientHandle, ref Guid interfaceGuid, int opcode, IntPtr reserved, out uint dataSize, out IntPtr data, out int valueType);
+    [DllImport("wlanapi.dll")]
+    private static extern uint WlanSetInterface(IntPtr clientHandle, ref Guid interfaceGuid, int opcode, uint dataSize, ref VeyonWlanPhyRadioState data, IntPtr reserved);
+    [DllImport("wlanapi.dll")]
+    private static extern void WlanFreeMemory(IntPtr memory);
+    [DllImport("wlanapi.dll")]
+    private static extern uint WlanCloseHandle(IntPtr clientHandle, IntPtr reserved);
+
+    public static void EnsureSoftwareRadioOn()
+    {
+        IntPtr clientHandle = IntPtr.Zero;
+        IntPtr interfaceList = IntPtr.Zero;
+        uint negotiatedVersion = 0;
+        if (WlanOpenHandle(2, IntPtr.Zero, out negotiatedVersion, out clientHandle) != 0) return;
+        try
+        {
+            if (WlanEnumInterfaces(clientHandle, IntPtr.Zero, out interfaceList) != 0 || interfaceList == IntPtr.Zero) return;
+            int interfaceCount = Marshal.ReadInt32(interfaceList);
+            int interfaceSize = Marshal.SizeOf(typeof(VeyonWlanInterfaceInfo));
+            for (int i = 0; i < interfaceCount; i++)
+            {
+                IntPtr item = IntPtr.Add(interfaceList, 8 + (i * interfaceSize));
+                VeyonWlanInterfaceInfo interfaceInfo = (VeyonWlanInterfaceInfo)Marshal.PtrToStructure(item, typeof(VeyonWlanInterfaceInfo));
+                uint dataSize = 0;
+                IntPtr radioState = IntPtr.Zero;
+                int valueType = 0;
+                if (WlanQueryInterface(clientHandle, ref interfaceInfo.InterfaceGuid, 4, IntPtr.Zero, out dataSize, out radioState, out valueType) != 0 || radioState == IntPtr.Zero) continue;
+                try
+                {
+                    int phyCount = Marshal.ReadInt32(radioState);
+                    for (int phy = 0; phy < phyCount && phy < 64; phy++)
+                    {
+                        int offset = 4 + (phy * 12);
+                        int softwareState = Marshal.ReadInt32(radioState, offset + 4);
+                        if (softwareState == 1) continue;
+                        VeyonWlanPhyRadioState state = new VeyonWlanPhyRadioState();
+                        state.PhyIndex = (uint)Marshal.ReadInt32(radioState, offset);
+                        state.SoftwareRadioState = 1;
+                        state.HardwareRadioState = 1;
+                        WlanSetInterface(clientHandle, ref interfaceInfo.InterfaceGuid, 4, (uint)Marshal.SizeOf(typeof(VeyonWlanPhyRadioState)), ref state, IntPtr.Zero);
+                    }
+                }
+                finally { WlanFreeMemory(radioState); }
+            }
+        }
+        finally
+        {
+            if (interfaceList != IntPtr.Zero) WlanFreeMemory(interfaceList);
+            WlanCloseHandle(clientHandle, IntPtr.Zero);
+        }
+    }
+}
+'@
+
 function Set-WifiReconnectTask {
     New-Item -Path $WallpaperDirectory -ItemType Directory -Force | Out-Null
     & icacls.exe $WallpaperDirectory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-11:(OI)(CI)RX' *> $null
@@ -393,8 +474,13 @@ function Set-WifiReconnectTask {
     $EscapedSsid = $Ssid.Replace("'", "''")
     $Watchdog = @"
 `$Ssid = '$EscapedSsid'
+`$WifiRadioInteropSource = @'
+$WifiRadioInteropSource
+'@
+if (-not ('VeyonClassroomWifiRadio' -as [type])) { Add-Type -TypeDefinition `$WifiRadioInteropSource -ErrorAction Stop }
 while (`$true) {
     try {
+        [VeyonClassroomWifiRadio]::EnsureSoftwareRadioOn()
         `$WifiAdapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
             `$_.MediaType -match '802\.11|Wireless|Wi-Fi' -or `$_.InterfaceDescription -match '802\.11|Wireless|Wi-Fi'
         })
@@ -411,7 +497,7 @@ while (`$true) {
         }
     }
     catch { }
-    Start-Sleep -Seconds 15
+    Start-Sleep -Seconds 3
 }
 "@
     Set-Content -LiteralPath $WifiWatchdogPath -Value $Watchdog -Encoding UTF8
@@ -420,9 +506,10 @@ while (`$true) {
     $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$WifiWatchdogPath`""
     $StartupTrigger = New-ScheduledTaskTrigger -AtStartup
+    $WifiTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
     $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     Stop-ScheduledTask -TaskName $WifiWatchdogTaskName -ErrorAction SilentlyContinue
-    Register-ScheduledTask -TaskName $WifiWatchdogTaskName -Action $Action -Trigger $StartupTrigger -Principal $Principal -Force | Out-Null
+    Register-ScheduledTask -TaskName $WifiWatchdogTaskName -Action $Action -Trigger $StartupTrigger -Principal $Principal -Settings $WifiTaskSettings -Force | Out-Null
     Start-ScheduledTask -TaskName $WifiWatchdogTaskName
 }
 
@@ -439,7 +526,7 @@ while (`$true) {
         }
     }
     catch { }
-    Start-Sleep -Seconds 15
+    Start-Sleep -Seconds 3
 }
 "@
     Set-Content -LiteralPath $BrightnessWatchdogPath -Value $BrightnessWatchdog -Encoding UTF8
@@ -448,9 +535,10 @@ while (`$true) {
     $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$BrightnessWatchdogPath`""
     $StartupTrigger = New-ScheduledTaskTrigger -AtStartup
+    $BrightnessTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
     $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     Stop-ScheduledTask -TaskName $BrightnessWatchdogTaskName -ErrorAction SilentlyContinue
-    Register-ScheduledTask -TaskName $BrightnessWatchdogTaskName -Action $Action -Trigger $StartupTrigger -Principal $Principal -Force | Out-Null
+    Register-ScheduledTask -TaskName $BrightnessWatchdogTaskName -Action $Action -Trigger $StartupTrigger -Principal $Principal -Settings $BrightnessTaskSettings -Force | Out-Null
     Start-ScheduledTask -TaskName $BrightnessWatchdogTaskName
 }
 
@@ -462,7 +550,7 @@ function Set-DdcBrightnessLogonTasks {
 try { Add-Type -TypeDefinition `$DdcSource -ErrorAction Stop } catch { exit 1 }
 while (`$true) {
     try { [void][VeyonClassroomDdcBrightness]::SetAllToMaximum() } catch { }
-    Start-Sleep -Seconds 15
+    Start-Sleep -Seconds 3
 }
 "@
     Set-Content -LiteralPath $DdcBrightnessWatchdogPath -Value $DdcWatchdog -Encoding UTF8
@@ -471,6 +559,7 @@ while (`$true) {
 
     $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$DdcBrightnessWatchdogPath`""
+    $DdcTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
     $ProfileList = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
     $Registered = 0
     foreach ($ProfileKey in (Get-ChildItem -LiteralPath $ProfileList -ErrorAction SilentlyContinue | Where-Object PSChildName -match '^S-1-5-21-')) {
@@ -484,7 +573,7 @@ while (`$true) {
         try {
             $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Sid
             $Principal = New-ScheduledTaskPrincipal -UserId $Sid -LogonType Interactive -RunLevel Limited
-            Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Force | Out-Null
+            Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $DdcTaskSettings -Force | Out-Null
             $Registered++
             if ($Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
                 Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -956,7 +1045,7 @@ function Restore-ProfileSettings {
     if (Test-Path -LiteralPath $LogDirectory -PathType Container) {
         Get-ChildItem -LiteralPath $LogDirectory -Filter 'papel-de-parede_original_*.bak' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     }
-    Write-ProfileLog 'Restauração das políticas da sala concluída. Navegadores removidos precisam ser reinstalados separadamente.'
+    Write-ProfileLog 'Restauração das políticas da sala concluída.'
 }
 
 function Get-ProfileDirectories {
@@ -985,6 +1074,7 @@ function Set-UserProfilePolicy {
     param([string]$HiveRoot, [string]$IdentityKind, [string]$IdentityValue)
 
     $script:CurrentProfileIdentity = [pscustomobject]@{ Kind = $IdentityKind; Value = $IdentityValue }
+    Set-ExtensionPolicies -HiveRoot $HiveRoot
 
     $ExplorerPolicy = "$HiveRoot\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
     Set-RegistryValue -Path $ExplorerPolicy -Name NoPersonalization -Value 1
@@ -993,13 +1083,14 @@ function Set-UserProfilePolicy {
     Set-RegistryValue -Path $ExplorerPolicy -Name NoChangeStartMenu -Value 1
     Set-RegistryValue -Path $ExplorerPolicy -Name NoSetTaskbar -Value 1
     Set-RegistryValue -Path $ExplorerPolicy -Name LockTaskbar -Value 1
-    Set-RegistryValue -Path $ExplorerPolicy -Name SettingsPageVisibility -Value 'hide:personalization;lockscreen;taskbar;display' -Type String
+    Set-RegistryValue -Path $ExplorerPolicy -Name SettingsPageVisibility -Value 'hide:personalization;lockscreen;taskbar;display;network-wifi;network-ethernet;network-airplanemode' -Type String
     Set-RegistryValue -Path "$HiveRoot\Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop" -Name NoChangingWallPaper -Value 1
     Set-RegistryValue -Path "$HiveRoot\Software\Policies\Microsoft\Windows\Explorer" -Name DisableControlCenter -Value 1
 
     $NetworkConnectionsPolicy = "$HiveRoot\Software\Policies\Microsoft\Windows\Network Connections"
     Set-RegistryValue -Path $NetworkConnectionsPolicy -Name NC_LanConnect -Value 0
     Set-RegistryValue -Path $NetworkConnectionsPolicy -Name NC_LanProperties -Value 1
+    Set-RegistryValue -Path $ExplorerPolicy -Name NoNetworkConnections -Value 1
 
     $SystemPolicy = "$HiveRoot\Software\Microsoft\Windows\CurrentVersion\Policies\System"
     Set-RegistryValue -Path $SystemPolicy -Name NoDispAppearancePage -Value 1
@@ -1062,7 +1153,7 @@ function Apply-PoliciesToAllProfiles {
         $HiveFile = Join-Path $ProfilePath 'NTUSER.DAT'
         & reg.exe load "HKU\$MountName" "$HiveFile" *> $null
         if ($LASTEXITCODE -ne 0) {
-            Write-ProfileLog "Não foi possível carregar o perfil offline $ProfilePath" 'ERROR'
+            Write-ProfileLog "Perfil offline indisponível para políticas por usuário: $ProfilePath" 'WARN'
             continue
         }
 
@@ -1075,6 +1166,9 @@ function Apply-PoliciesToAllProfiles {
             [GC]::Collect()
             [GC]::WaitForPendingFinalizers()
             & reg.exe unload "HKU\$MountName" *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-ProfileLog "Não foi possível descarregar o perfil temporário $ProfilePath. As políticas do computador continuam ativas." 'WARN'
+            }
         }
     }
 
@@ -1091,7 +1185,13 @@ function Apply-PoliciesToAllProfiles {
                 [GC]::Collect()
                 [GC]::WaitForPendingFinalizers()
                 & reg.exe unload "HKU\$MountName" *> $null
+                if ($LASTEXITCODE -ne 0) {
+                    Write-ProfileLog 'Não foi possível descarregar o perfil padrão. As políticas do computador continuam ativas.' 'WARN'
+                }
             }
+        }
+        else {
+            Write-ProfileLog 'Perfil padrão indisponível para políticas por usuário. As políticas do computador continuam ativas.' 'WARN'
         }
     }
 }
@@ -1105,33 +1205,84 @@ function Get-BrowserProfileRoots {
     return $Roots
 }
 
-function Set-BrowserPolicies {
-    $ExtensionPolicies = @{
+function Set-ExtensionPolicies {
+    param([string]$HiveRoot)
+
+    $ExtensionPolicies = [ordered]@{
         '*' = @{ installation_mode = 'blocked' }
     }
 
     foreach ($Root in (Get-BrowserProfileRoots)) {
         if (-not (Test-Path -LiteralPath $Root -PathType Container)) { continue }
-        Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -eq 'Default' -or $_.Name -match '^Profile '
-        } | ForEach-Object {
-            $ExtensionDirectory = Join-Path $_.FullName 'Extensions'
-            if (Test-Path -LiteralPath $ExtensionDirectory -PathType Container) {
-                Get-ChildItem -LiteralPath $ExtensionDirectory -Directory -ErrorAction SilentlyContinue | Where-Object {
-                    $_.Name -match '^[a-p]{32}$'
-                } | ForEach-Object {
-                    $ExtensionPolicies[$_.Name] = @{ installation_mode = 'removed' }
+
+        Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -eq 'Default' -or $_.Name -match '^Profile ' } |
+            ForEach-Object {
+                $ExtensionDirectory = Join-Path $_.FullName 'Extensions'
+                if (Test-Path -LiteralPath $ExtensionDirectory -PathType Container) {
+                    Get-ChildItem -LiteralPath $ExtensionDirectory -Directory -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Name -match '^[a-p]{32}$' } |
+                        ForEach-Object {
+                            $ExtensionPolicies[$_.Name] = @{ installation_mode = 'removed' }
+                        }
                 }
             }
-        }
     }
 
-    $ExtensionSettings = $ExtensionPolicies | ConvertTo-Json -Depth 5 -Compress
+    $ExtensionSettings = ConvertTo-Json -InputObject $ExtensionPolicies -Depth 5 -Compress
+    $RegistryHive = if ($HiveRoot -eq 'Registry::HKEY_LOCAL_MACHINE') {
+        [Microsoft.Win32.RegistryHive]::LocalMachine
+    }
+    else {
+        [Microsoft.Win32.RegistryHive]::Users
+    }
+    $HivePrefix = if ($RegistryHive -eq [Microsoft.Win32.RegistryHive]::Users) {
+        $HiveRoot -replace '^Registry::HKEY_USERS\\', ''
+    }
+    else {
+        ''
+    }
+
+    foreach ($Browser in 'Google\Chrome', 'Microsoft\Edge') {
+        $Policy = "$HiveRoot\SOFTWARE\Policies\$Browser"
+        Set-RegistryValue -Path "$Policy\ExtensionInstallBlocklist" -Name '1' -Value '*' -Type String
+        Set-RegistryValue -Path $Policy -Name ExtensionSettings -Value $ExtensionSettings -Type String
+
+        foreach ($ViewName in 'Registry64', 'Registry32') {
+            $View = [Enum]::Parse([Microsoft.Win32.RegistryView], $ViewName)
+            $BaseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey($RegistryHive, $View)
+            try {
+                $Prefix = if ($HivePrefix) { $HivePrefix + '\' } else { '' }
+                $PolicySubKey = $Prefix + "SOFTWARE\Policies\$Browser"
+                $PolicyKey = $BaseKey.OpenSubKey($PolicySubKey, $false)
+                $BlocklistKey = $BaseKey.OpenSubKey("$PolicySubKey\ExtensionInstallBlocklist", $false)
+                try {
+                    if (-not $PolicyKey -or -not $BlocklistKey) {
+                        throw "A política de extensões não foi gravada em $Browser ($ViewName)."
+                    }
+                    $AppliedSettings = $PolicyKey.GetValue('ExtensionSettings', $null)
+                    $AppliedBlocklist = $BlocklistKey.GetValue('1', $null)
+                    $ParsedSettings = $AppliedSettings | ConvertFrom-Json -ErrorAction Stop
+                    if ($ParsedSettings.'*'.installation_mode -ne 'blocked' -or $AppliedBlocklist -ne '*') {
+                        throw "A política de extensões não confirmou bloqueio em $Browser ($ViewName)."
+                    }
+                }
+                finally {
+                    if ($PolicyKey) { $PolicyKey.Close() }
+                    if ($BlocklistKey) { $BlocklistKey.Close() }
+                }
+            }
+            finally { $BaseKey.Close() }
+        }
+    }
+}
+
+function Set-BrowserPolicies {
+    Set-ExtensionPolicies -HiveRoot 'Registry::HKEY_LOCAL_MACHINE'
     $Chrome = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Google\Chrome'
     $Edge = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Edge'
 
     foreach ($BrowserPolicy in @($Chrome, $Edge)) {
-        Set-RegistryValue -Path $BrowserPolicy -Name ExtensionSettings -Value $ExtensionSettings -Type String
         Set-RegistryValue -Path $BrowserPolicy -Name BrowserSignin -Value 0
         Set-RegistryValue -Path $BrowserPolicy -Name SyncDisabled -Value 1
         Set-RegistryValue -Path $BrowserPolicy -Name BrowserAddPersonEnabled -Value 0
@@ -1139,9 +1290,9 @@ function Set-BrowserPolicies {
         Set-RegistryValue -Path $BrowserPolicy -Name ShowHomeButton -Value 1
         Set-RegistryValue -Path $BrowserPolicy -Name BookmarkBarEnabled -Value 0
         Set-RegistryValue -Path $BrowserPolicy -Name HomepageIsNewTabPage -Value 0
-        Set-RegistryValue -Path $BrowserPolicy -Name HomepageLocation -Value 'https://www.sp.senai.br/' -Type String
+        Set-RegistryValue -Path $BrowserPolicy -Name HomepageLocation -Value 'https://sp.senai.br/' -Type String
         Set-RegistryValue -Path $BrowserPolicy -Name RestoreOnStartup -Value 4
-        Set-RegistryValue -Path "$BrowserPolicy\RestoreOnStartupURLs" -Name '1' -Value 'https://www.sp.senai.br/' -Type String
+        Set-RegistryValue -Path "$BrowserPolicy\RestoreOnStartupURLs" -Name '1' -Value 'https://sp.senai.br/' -Type String
         Set-RegistryValue -Path $BrowserPolicy -Name RestoreOnStartupUserURLsEnabled -Value 0
     }
 
@@ -1159,6 +1310,8 @@ function Set-BrowserPolicies {
     Set-RegistryValue -Path $Edge -Name EdgeSidebarCustomizeEnabled -Value 0
 
     Set-RegistryValue -Path $Edge -Name BrowserAddProfileEnabled -Value 0
+    Set-RegistryValue -Path $Edge -Name BrowserGuestModeEnabled -Value 0
+    Set-RegistryValue -Path $Edge -Name InPrivateModeAvailability -Value 1
     Set-RegistryValue -Path $Edge -Name NonRemovableProfileEnabled -Value 0
     Set-RegistryValue -Path $Edge -Name StartupBoostEnabled -Value 0
     Set-RegistryValue -Path $Edge -Name BackgroundModeEnabled -Value 0
@@ -1179,7 +1332,7 @@ function Set-BrowserPolicies {
     Set-RegistryValue -Path $Edge -Name DefaultSearchProviderSearchURL -Value 'https://www.bing.com/search?q={searchTerms}' -Type String
     Set-RegistryValue -Path $Edge -Name DefaultSearchProviderSuggestURL -Value 'https://www.bing.com/osjson.aspx?query={searchTerms}' -Type String
     Set-RegistryValue -Path $Edge -Name DefaultSearchProviderIconURL -Value 'https://www.bing.com/favicon.ico' -Type String
-    Write-ProfileLog "Políticas gerenciadas do Chrome e Edge configuradas. IDs existentes de extensões encontrados: $($ExtensionPolicies.Count - 1)."
+    Write-ProfileLog 'Políticas gerenciadas do Chrome e Edge configuradas. Extensões existentes serão removidas ao reabrir os navegadores e novas instalações ficarão bloqueadas.'
 }
 
 function Set-ComputerPolicies {
@@ -1188,7 +1341,12 @@ function Set-ComputerPolicies {
     if ($script:WallpaperReady) {
         Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Name LockScreenImage -Value $script:WallpaperPath -Type String
     }
-    Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds' -Name EnableFeeds -Value 0
+    try {
+        Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds' -Name EnableFeeds -Value 0
+    }
+    catch {
+        Write-ProfileLog "A política de feeds do computador não pôde ser gravada e foi ignorada: $($_.Exception.Message)" 'WARN'
+    }
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Dsh' -Name AllowNewsAndInterests -Value 0
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Appx' -Name BlockNonAdminUserInstall -Value 1
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Installer' -Name DisableMSI -Value 1
@@ -1252,7 +1410,7 @@ function New-SenaiBrowserShortcuts {
         $ShortcutPath = Join-Path $PublicDesktop $Target.Name
         $Shortcut = $Shell.CreateShortcut($ShortcutPath)
         $Shortcut.TargetPath = $Executable
-        $Shortcut.Arguments = 'https://www.sp.senai.br/'
+        $Shortcut.Arguments = 'https://sp.senai.br/'
         $Shortcut.WorkingDirectory = Split-Path -Parent $Executable
         $Shortcut.IconLocation = "$Executable,0"
         $Shortcut.Save()
@@ -1262,14 +1420,6 @@ function New-SenaiBrowserShortcuts {
 }
 
 function Set-AppLockerBaseline {
-    $BrowserExecutables = @(Get-ClassroomBrowserExecutables -MachineOnly)
-    $HasChrome = $BrowserExecutables | Where-Object { $_ -match '(?i)\\Google\\Chrome\\Application\\chrome\.exe$' }
-    $HasEdge = $BrowserExecutables | Where-Object { $_ -match '(?i)\\Microsoft\\Edge\\Application\\msedge\.exe$' }
-    if (-not $HasChrome -or -not $HasEdge) {
-        Write-ProfileLog 'Chrome e Edge não foram encontrados em instalações padrão. AppLocker ficou sem impor bloqueios para manter disponíveis os navegadores da sala.' 'ERROR'
-        return
-    }
-
     $AppIdService = Get-Service -Name AppIDSvc -ErrorAction SilentlyContinue
     if (-not $AppIdService) {
         Write-ProfileLog 'AppLocker não está disponível nesta edição do Windows.' 'ERROR'
@@ -1282,9 +1432,7 @@ function Set-AppLockerBaseline {
         try {
             Get-AppLockerPolicy -Local -Xml -ErrorAction Stop | Set-Content -LiteralPath $AppLockerBackupPath -Encoding UTF8
         }
-        catch {
-            Write-ProfileLog "Não foi possível salvar a política AppLocker anterior: $($_.Exception.Message)" 'ERROR'
-        }
+        catch { Write-ProfileLog "Não foi possível salvar a política AppLocker anterior: $($_.Exception.Message)" 'ERROR' }
     }
     try {
         if (-not (Test-Path -LiteralPath $AppLockerBackupPath)) { throw 'arquivo de backup ausente' }
@@ -1297,227 +1445,67 @@ function Set-AppLockerBaseline {
     }
 
     $Enforcement = if ($AuditOnly) { 'AuditOnly' } else { 'Enabled' }
+    $ProgramRules = [System.Collections.Generic.List[string]]::new()
+    $ProgramScriptRules = [System.Collections.Generic.List[string]]::new()
+    foreach ($Directory in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) }) {
+        $RuleId = [Guid]::NewGuid().ToString()
+        $RuleName = [Security.SecurityElement]::Escape("Aplicativos instalados em $Directory")
+        $RulePath = [Security.SecurityElement]::Escape((Join-Path $Directory '*'))
+        $ProgramRules.Add("    <FilePathRule Id=`"$RuleId`" Name=`"$RuleName`" Description=`"Permite aplicativos instalados para todos os usuários`" UserOrGroupSid=`"S-1-1-0`" Action=`"Allow`"><Conditions><FilePathCondition Path=`"$RulePath`" /></Conditions></FilePathRule>")
+
+        $RuleId = [Guid]::NewGuid().ToString()
+        $RuleName = [Security.SecurityElement]::Escape("Scripts de aplicativos instalados em $Directory")
+        $RulePath = [Security.SecurityElement]::Escape((Join-Path $Directory '*'))
+        $ProgramScriptRules.Add("    <FilePathRule Id=`"$RuleId`" Name=`"$RuleName`" Description=`"Permite scripts de aplicativos instalados para todos os usuários`" UserOrGroupSid=`"S-1-1-0`" Action=`"Allow`"><Conditions><FilePathCondition Path=`"$RulePath`" /></Conditions></FilePathRule>")
+    }
+
     $PolicyXml = @"
 <AppLockerPolicy Version="1">
   <RuleCollection Type="Exe" EnforcementMode="$Enforcement">
+    <FilePathRule Id="e04699e0-2630-4a7c-87b8-34a6619e41df" Name="Bloqueia executáveis temporários do Windows para alunos" Description="Impede executar programas em Windows Temp" UserOrGroupSid="S-1-5-32-545" Action="Deny"><Conditions><FilePathCondition Path="%WINDIR%\Temp\*" /></Conditions></FilePathRule>
     <FilePathRule Id="a9e8db6a-b2bf-4dd0-8c8a-7d82f92587aa" Name="Executáveis do Windows" Description="Permite binários fornecidos pelo Windows" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%WINDIR%\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="5e8dc530-772d-4f79-9811-9b69cfb8c53e" Name="Programas instalados pela TI" Description="Permite aplicativos instalados em Program Files" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%PROGRAMFILES%\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="67b4d078-7ac2-46f2-bbdb-5e51fcd497f4" Name="Programas instalados pela TI x86" Description="Permite aplicativos de 32 bits instalados em Program Files" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%PROGRAMFILES(X86)%\*" /></Conditions></FilePathRule>
+$($ProgramRules -join "`n")
     <FilePathRule Id="b8e31ed1-139a-43c9-8e0e-a2c31e525bcc" Name="Administradores" Description="Permite manutenção administrativa" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
   </RuleCollection>
   <RuleCollection Type="Script" EnforcementMode="$Enforcement">
+    <FilePathRule Id="e1474f2d-c787-4bbd-9b89-c953a511c083" Name="Bloqueia scripts temporários do Windows para alunos" Description="Impede executar scripts em Windows Temp" UserOrGroupSid="S-1-5-32-545" Action="Deny"><Conditions><FilePathCondition Path="%WINDIR%\Temp\*" /></Conditions></FilePathRule>
     <FilePathRule Id="f78a689c-552f-4dc6-bbbb-71a16f08a922" Name="Scripts do Windows" Description="Permite scripts do Windows" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%WINDIR%\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="ef842196-afb3-4abd-9bd2-66330f2e58d7" Name="Scripts instalados pela TI" Description="Permite scripts em Program Files" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%PROGRAMFILES%\*" /></Conditions></FilePathRule>
-    <FilePathRule Id="2938f5f4-410c-4218-8474-10fb87d2f0a4" Name="Scripts instalados pela TI x86" Description="Permite scripts em Program Files x86" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%PROGRAMFILES(X86)%\*" /></Conditions></FilePathRule>
+$($ProgramScriptRules -join "`n")
     <FilePathRule Id="0f335ca5-464e-4b3f-aa96-d5a0bcbf6277" Name="Scripts protegidos do perfil da sala" Description="Permite as tarefas agendadas protegidas de manutenção de rede e brilho" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%OSDRIVE%\ProgramData\VeyonClassroom\*" /></Conditions></FilePathRule>
     <FilePathRule Id="2171530c-40c6-46df-a02d-d14182bfa0e8" Name="Scripts de administradores" Description="Permite scripts administrativos" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
   </RuleCollection>
-  <RuleCollection Type="Msi" EnforcementMode="NotConfigured" />
-  <RuleCollection Type="Appx" EnforcementMode="NotConfigured" />
+  <RuleCollection Type="Msi" EnforcementMode="$Enforcement">
+    <FilePathRule Id="23e32715-cbec-46bc-aadf-ae3f6ad9377a" Name="MSI para administradores" Description="Permite instalação e manutenção MSI por administradores" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
+    <FilePathRule Id="08ab70d6-4fa1-47fd-b974-31b6de4a10c0" Name="MSI para o sistema" Description="Permite instalação e manutenção MSI pelo Windows" UserOrGroupSid="S-1-5-18" Action="Allow"><Conditions><FilePathCondition Path="*" /></Conditions></FilePathRule>
+  </RuleCollection>
+  <RuleCollection Type="Appx" EnforcementMode="$Enforcement">
+    <FilePublisherRule Id="a0eaee4b-fc5d-43e8-98cf-eae27fc9ea11" Name="Aplicativos empacotados instalados" Description="Permite aplicativos empacotados assinados de todos os fornecedores" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>
+    <FilePublisherRule Id="a2c73a6e-76a6-4fc2-8c26-52b5b3c4fe2a" Name="Aplicativos empacotados para administradores" Description="Permite manutenção administrativa de aplicativos empacotados" UserOrGroupSid="S-1-5-32-544" Action="Allow"><Conditions><FilePublisherCondition PublisherName="*" ProductName="*" BinaryName="*"><BinaryVersionRange LowSection="0.0.0.0" HighSection="*" /></FilePublisherCondition></Conditions></FilePublisherRule>
+  </RuleCollection>
 </AppLockerPolicy>
 "@
 
     $PolicyFile = Join-Path $env:TEMP 'VeyonClassroom-AppLocker.xml'
     Set-Content -LiteralPath $PolicyFile -Value $PolicyXml -Encoding UTF8
     try {
-        Set-Service -Name AppIDSvc -StartupType Automatic
-        Start-Service -Name AppIDSvc -ErrorAction SilentlyContinue
+        try {
+            Set-Service -Name AppIDSvc -StartupType Automatic -ErrorAction Stop
+        }
+        catch {
+            Write-ProfileLog "Não foi possível alterar a inicialização do serviço AppIDSvc: $($_.Exception.Message)" 'WARN'
+        }
+        try {
+            Start-Service -Name AppIDSvc -ErrorAction Stop
+        }
+        catch {
+            Write-ProfileLog "Não foi possível iniciar o serviço AppIDSvc: $($_.Exception.Message)" 'WARN'
+        }
         Set-AppLockerPolicy -XmlPolicy $PolicyFile -ErrorAction Stop
         $Mode = if ($AuditOnly) { 'auditoria' } else { 'bloqueio' }
-        Write-ProfileLog "AppLocker aplicado em modo $Mode para executáveis e scripts fora dos diretórios gerenciados."
+        Write-ProfileLog "AppLocker aplicado em modo $Mode. Alunos podem executar Windows, aplicativos em Program Files e pacotes assinados já instalados; programas fora desses locais e instalações MSI por contas padrão ficam bloqueados."
     }
-    catch {
-        Write-ProfileLog "Falha ao aplicar a política AppLocker: $($_.Exception.Message)" 'ERROR'
-    }
-    finally {
-        Remove-Item -LiteralPath $PolicyFile -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Remove-OtherBrowsers {
-    $Pattern = '(?i)(Firefox|Brave|Opera|Vivaldi|Chromium|Waterfox|Tor Browser|Yandex Browser|Safari|Pale Moon|Maxthon|Comodo Dragon|Avast Secure Browser|AVG Secure Browser|Epic Privacy Browser|Slimjet|SRWare Iron|Floorp|LibreWolf|Mullvad Browser|Zen Browser|DuckDuckGo Browser|Naver Whale|UC Browser|Cent Browser|Falkon|Iridium|K-Meleon|SeaMonkey|Midori|Qutebrowser|Thorium|Sidekick|CCleaner Browser|UR Browser|Arc Browser|Google Chrome.*(Beta|Canary|Dev)|Microsoft Edge.*(Beta|Canary|Dev))'
-    $Entries = [System.Collections.Generic.List[object]]::new()
-    $MachineRoots = @(
-        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-        'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
-    )
-
-    foreach ($Root in $MachineRoots) {
-        if (-not (Test-Path -LiteralPath $Root)) { continue }
-        foreach ($EntryKey in (Get-ChildItem -LiteralPath $Root -ErrorAction SilentlyContinue)) {
-            $Entry = Get-ItemProperty -LiteralPath $EntryKey.PSPath -ErrorAction SilentlyContinue
-            if ($Entry.DisplayName -match $Pattern -and $Entry.DisplayName -notmatch '(?i)WebView|Update|Driver') {
-                $Entries.Add([pscustomobject]@{
-                    DisplayName = $Entry.DisplayName
-                    QuietUninstallString = $Entry.QuietUninstallString
-                    UninstallString = $Entry.UninstallString
-                    ProfilePath = $null
-                })
-            }
-        }
-    }
-
-    foreach ($ProfilePath in (Get-ProfileDirectories)) {
-        $ProfileHive = Join-Path $ProfilePath 'NTUSER.DAT'
-        if (-not (Test-Path -LiteralPath $ProfileHive -PathType Leaf)) { continue }
-
-        $HiveName = $null
-        $ProfileSid = $null
-        $ProfileKey = Get-ChildItem -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList' -ErrorAction SilentlyContinue | Where-Object {
-            [Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $_.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath) -eq $ProfilePath
-        } | Select-Object -First 1
-        if ($ProfileKey -and (Test-Path -LiteralPath "Registry::HKEY_USERS\$($ProfileKey.PSChildName)")) {
-            $HiveName = $ProfileKey.PSChildName
-            $ProfileSid = $HiveName
-        }
-        else {
-            $HiveName = 'VeyonClassroom_Uninstall_' + [Guid]::NewGuid().ToString('N')
-            & reg.exe load "HKU\$HiveName" "$ProfileHive" *> $null
-            if ($LASTEXITCODE -ne 0) { continue }
-        }
-
-        try {
-            foreach ($UserRoot in @(
-                "Registry::HKEY_USERS\$HiveName\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-                "Registry::HKEY_USERS\$HiveName\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
-            )) {
-                if (Test-Path -LiteralPath $UserRoot) {
-                    foreach ($EntryKey in (Get-ChildItem -LiteralPath $UserRoot -ErrorAction SilentlyContinue)) {
-                        $Entry = Get-ItemProperty -LiteralPath $EntryKey.PSPath -ErrorAction SilentlyContinue
-                        if ($Entry.DisplayName -match $Pattern -and $Entry.DisplayName -notmatch '(?i)WebView|Update|Driver') {
-                            $Entries.Add([pscustomobject]@{
-                                DisplayName = $Entry.DisplayName
-                                QuietUninstallString = $Entry.QuietUninstallString
-                                UninstallString = $Entry.UninstallString
-                                ProfilePath = $ProfilePath
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        finally {
-            if (-not $ProfileSid) {
-                [GC]::Collect()
-                [GC]::WaitForPendingFinalizers()
-                & reg.exe unload "HKU\$HiveName" *> $null
-            }
-        }
-    }
-
-    foreach ($Entry in $Entries | Sort-Object DisplayName, ProfilePath, QuietUninstallString, UninstallString -Unique) {
-        $Command = if ($Entry.QuietUninstallString) { $Entry.QuietUninstallString } else { $Entry.UninstallString }
-        if (-not $Command) {
-            Write-ProfileLog "Navegador encontrado sem comando de remoção: $($Entry.DisplayName)" 'ERROR'
-            continue
-        }
-
-        if ($Command -match '(?i)msiexec(?:\.exe)?\s+.*?({[0-9A-F-]{36}})') {
-            $ProductCode = $Matches[1]
-            try {
-                $Process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList @('/x', $ProductCode, '/qn', '/norestart') -Wait -PassThru
-            }
-            catch {
-                Write-ProfileLog "Falha ao remover $($Entry.DisplayName): $($_.Exception.Message)" 'ERROR'
-                continue
-            }
-        }
-        else {
-            $Executable = $null
-            $UninstallArguments = ''
-            if ($Command -match '^\s*"([^"]+\.exe)"\s*(.*)$') {
-                $Executable = $Matches[1]
-                $UninstallArguments = $Matches[2]
-            }
-            elseif ($Command -match '^\s*([^\s]+\.exe)\s*(.*)$') {
-                $Executable = $Matches[1]
-                $UninstallArguments = $Matches[2]
-            }
-
-            if ($Executable -and $Entry.ProfilePath) {
-                $UninstallArguments = $UninstallArguments.Replace('%LOCALAPPDATA%', (Join-Path $Entry.ProfilePath 'AppData\Local'))
-                $UninstallArguments = $UninstallArguments.Replace('%APPDATA%', (Join-Path $Entry.ProfilePath 'AppData\Roaming'))
-                $UninstallArguments = $UninstallArguments.Replace('%USERPROFILE%', $Entry.ProfilePath)
-                $Executable = $Executable.Replace('%LOCALAPPDATA%', (Join-Path $Entry.ProfilePath 'AppData\Local'))
-                $Executable = $Executable.Replace('%APPDATA%', (Join-Path $Entry.ProfilePath 'AppData\Roaming'))
-                $Executable = $Executable.Replace('%USERPROFILE%', $Entry.ProfilePath)
-            }
-            $Executable = [Environment]::ExpandEnvironmentVariables($Executable)
-            $UninstallArguments = [Environment]::ExpandEnvironmentVariables($UninstallArguments)
-
-            if (-not $Executable -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
-                Write-ProfileLog "Não foi possível localizar o desinstalador de $($Entry.DisplayName)" 'ERROR'
-                continue
-            }
-
-            $Signature = Get-AuthenticodeSignature -LiteralPath $Executable
-            if ($Signature.Status -ne 'Valid' -or $Signature.SignerCertificate.Subject -notmatch '(?i)Mozilla|Brave|Opera|Vivaldi|Waterfox|Yandex|Apple|Avast|AVG|Maxthon|Slimjet|Pale Moon|Moonchild|Epic|Comodo|Tor Project|LibreWolf|Mullvad|Floorp|Zen Browser|DuckDuckGo|Naver|Cent Browser|Falkon|Iridium|SeaMonkey|Midori|Qutebrowser|Thorium|Sidekick|CCleaner|UR Browser|Arc Browser|Google|Microsoft') {
-                Write-ProfileLog "Desinstalador sem assinatura reconhecida, ignorado: $Executable" 'ERROR'
-                continue
-            }
-
-            if (-not $UninstallArguments) { $UninstallArguments = '/S' }
-            try {
-                $Process = Start-Process -FilePath $Executable -ArgumentList $UninstallArguments -Wait -PassThru
-            }
-            catch {
-                Write-ProfileLog "Falha ao remover $($Entry.DisplayName): $($_.Exception.Message)" 'ERROR'
-                continue
-            }
-        }
-
-        if ($Process.ExitCode -eq 0 -or $Process.ExitCode -eq 3010) {
-            Write-ProfileLog "Desinstalação solicitada: $($Entry.DisplayName) (código $($Process.ExitCode))."
-        }
-        else {
-            Write-ProfileLog "Desinstalação pendente para $($Entry.DisplayName) (código $($Process.ExitCode))." 'ERROR'
-        }
-    }
-
-    if ($Entries.Count -eq 0) {
-        Write-ProfileLog 'Nenhum navegador adicional registrado foi encontrado para desinstalação.'
-    }
-
-    $AppxBrowsers = @()
-    try {
-        $AppxBrowsers = @(Get-AppxPackage -AllUsers -ErrorAction Stop | Where-Object {
-            $_.Name -match '(?i)Firefox|Brave|Opera|Vivaldi|Chromium|TorBrowser|Yandex|Waterfox|DuckDuckGo|Google.*Chrome.*(Beta|Canary|Dev)|MicrosoftEdge.*(Beta|Canary|Dev)' -and
-            $_.Name -notmatch '(?i)WebView|MicrosoftEdge(?!.*(?:Beta|Canary|Dev))'
-        } | Sort-Object PackageFullName -Unique)
-    }
-    catch { Write-ProfileLog "Não foi possível consultar navegadores Appx instalados: $($_.Exception.Message)" 'ERROR' }
-    foreach ($Package in $AppxBrowsers) {
-        try {
-            Remove-AppxPackage -Package $Package.PackageFullName -AllUsers -ErrorAction Stop
-            Write-ProfileLog "Remoção de navegador Appx solicitada: $($Package.Name)"
-        }
-        catch { Write-ProfileLog "Não foi possível remover o pacote $($Package.Name): $($_.Exception.Message)" 'ERROR' }
-    }
-
-    $ProvisionedBrowsers = @()
-    try {
-        $ProvisionedBrowsers = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object {
-            $_.DisplayName -match '(?i)Firefox|Brave|Opera|Vivaldi|Chromium|TorBrowser|Yandex|Waterfox|DuckDuckGo|Google.*Chrome.*(Beta|Canary|Dev)|MicrosoftEdge.*(Beta|Canary|Dev)' -and
-            $_.DisplayName -notmatch '(?i)WebView|MicrosoftEdge(?!.*(?:Beta|Canary|Dev))'
-        } | Sort-Object PackageName -Unique)
-    }
-    catch { Write-ProfileLog "Não foi possível consultar navegadores Appx provisionados: $($_.Exception.Message)" 'ERROR' }
-    foreach ($Package in $ProvisionedBrowsers) {
-        try {
-            Remove-AppxProvisionedPackage -Online -PackageName $Package.PackageName -ErrorAction Stop | Out-Null
-            Write-ProfileLog "Remoção de navegador provisionado solicitada: $($Package.DisplayName)"
-        }
-        catch { Write-ProfileLog "Não foi possível remover o pacote provisionado $($Package.DisplayName): $($_.Exception.Message)" 'ERROR' }
-    }
-
-    try {
-        $InternetExplorer = Get-WindowsOptionalFeature -Online -FeatureName Internet-Explorer-Optional-amd64 -ErrorAction SilentlyContinue
-        if ($InternetExplorer -and $InternetExplorer.State -eq 'Enabled') {
-            Disable-WindowsOptionalFeature -Online -FeatureName Internet-Explorer-Optional-amd64 -NoRestart -ErrorAction Stop | Out-Null
-            Write-ProfileLog 'Remoção do Internet Explorer solicitada. Reinicialização necessária.'
-        }
-    }
-    catch { Write-ProfileLog "Não foi possível consultar/desativar o recurso Internet Explorer: $($_.Exception.Message)" }
+    catch { Write-ProfileLog "Falha ao aplicar a política AppLocker: $($_.Exception.Message)" 'ERROR' }
+    finally { Remove-Item -LiteralPath $PolicyFile -Force -ErrorAction SilentlyContinue }
 }
 
 if ($Restore) {
@@ -1592,7 +1580,7 @@ try {
             }
         }
         catch {
-            Write-ProfileLog "Imagem de fundo inválida ou inacessível em $($Candidates[0]): $($_.Exception.GetType().FullName) — $($_.Exception.Message)" 'ERROR'
+            Write-ProfileLog "Imagem de fundo inválida ou inacessível em $($Candidates[0]): $($_.Exception.GetType().FullName) - $($_.Exception.Message)" 'ERROR'
         }
     }
     else {
@@ -1606,7 +1594,6 @@ try {
         @{ Name = 'manutenção automática do brilho'; Action = { Set-ScreenBrightnessTask } },
         @{ Name = 'manutenção DDC/CI por usuário'; Action = { Set-DdcBrightnessLogonTasks } },
         @{ Name = 'política de senha'; Action = { Set-NonExpiringLocalPasswords } },
-        @{ Name = 'remoção de navegadores'; Action = { Remove-OtherBrowsers } },
         @{ Name = 'políticas do computador'; Action = { Set-ComputerPolicies } },
         @{ Name = 'políticas dos navegadores'; Action = { Set-BrowserPolicies } },
         @{ Name = 'atalhos do portal SENAI'; Action = { New-SenaiBrowserShortcuts } },
@@ -1615,7 +1602,7 @@ try {
     )
     foreach ($Step in $ProfileSteps) {
         try { & $($Step.Action) }
-        catch { Write-ProfileLog "Falha ao aplicar $($Step.Name), linha $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message) — $($_.InvocationInfo.Line)" 'ERROR' }
+        catch { Write-ProfileLog "Falha ao aplicar $($Step.Name), linha $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message) - $($_.InvocationInfo.Line)" 'ERROR' }
     }
 
     Write-ProfileLog 'Perfil da sala aplicado, incluindo Wi-Fi oficial e senha local sem expiração. Reinicie a estação e confira as políticas antes da distribuição.'
