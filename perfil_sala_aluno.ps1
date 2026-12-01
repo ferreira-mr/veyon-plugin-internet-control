@@ -1374,16 +1374,6 @@ function Set-ComputerPolicies {
     if ($script:WallpaperReady) {
         Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Personalization' -Name LockScreenImage -Value $script:WallpaperPath -Type String
     }
-    try {
-        Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds' -Name EnableFeeds -Value 0
-    }
-    catch {
-        Write-ProfileLog "A política de feeds do computador não pôde ser gravada e foi ignorada: $($_.Exception.Message)" 'WARN'
-    }
-    try {
-        Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Dsh' -Name AllowNewsAndInterests -Value 0
-    }
-    catch { Write-ProfileLog "A política de widgets/news não pôde ser gravada e foi ignorada: $($_.Exception.Message)" 'WARN' }
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Appx' -Name BlockNonAdminUserInstall -Value 1
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Installer' -Name DisableMSI -Value 1
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\WindowsStore' -Name RemoveWindowsStore -Value 1
@@ -1401,7 +1391,7 @@ function Set-ComputerPolicies {
 
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\System' -Name DisableAcrylicBackgroundOnLogon -Value 1
     Set-RegistryValue -Path 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Windows\Explorer' -Name LockTaskbar -Value 1
-    Write-ProfileLog 'Políticas de bloqueio de personalização, widgets, Bluetooth e instalação de pacotes aplicadas.'
+    Write-ProfileLog 'Políticas de personalização, Bluetooth e instalação de pacotes aplicadas.'
 }
 
 function Get-ClassroomBrowserExecutables {
@@ -1571,10 +1561,10 @@ try {
         }
     }
     elseif ($Candidates.Count -eq 0) {
-        Write-ProfileLog 'Nenhuma imagem de fundo foi fornecida; mantendo o plano de fundo atual.' 'WARN'
+        Write-ProfileLog 'Nenhuma imagem de fundo foi fornecida; mantendo o plano de fundo atual.' 'INFO'
     }
     else {
-        Write-ProfileLog 'Mais de uma imagem de fundo foi encontrada; mantendo o plano de fundo atual.' 'ERROR'
+        Write-ProfileLog 'Mais de uma imagem de fundo foi encontrada; mantendo o plano de fundo atual.' 'INFO'
     }
 
     $ProfileSteps = @(

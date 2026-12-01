@@ -23,6 +23,7 @@ const QString s_selectedServicesKey = QStringLiteral("SelectedServices");
 const QString s_customUrlsKey = QStringLiteral("CustomUrls");
 const QString s_legacyAllowedUrlsKey = QStringLiteral("AllowedUrls");
 const QString s_senaiMigrationKey = QStringLiteral("SenaiPortalDefaultAdded");
+const QString s_newServicesMigrationKey = QStringLiteral("FigmaAndSenaiIdentityDefaultsAdded");
 
 QStringList allServiceIds()
 {
@@ -92,6 +93,19 @@ QStringList selectedServiceIds(QSettings& settings)
 		}
 		settings.setValue(s_selectedServicesKey, ids);
 		settings.setValue(s_senaiMigrationKey, true);
+		settings.sync();
+	}
+	if (!settings.value(s_newServicesMigrationKey, false).toBool())
+	{
+		for (const auto& serviceId : {QStringLiteral("figma"), QStringLiteral("identidadeSenai")})
+		{
+			if (!ids.contains(serviceId))
+			{
+				ids.append(serviceId);
+			}
+		}
+		settings.setValue(s_selectedServicesKey, ids);
+		settings.setValue(s_newServicesMigrationKey, true);
 		settings.sync();
 	}
 	return ids;

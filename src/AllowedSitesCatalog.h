@@ -23,6 +23,7 @@ inline const QVector<AllowedSiteService>& allowedSiteServices()
 		{
 			QStringLiteral("senai"), QStringLiteral("Portal SENAI-SP"),
 			{
+				QStringLiteral("https://sp.senai.br/*"),
 				QStringLiteral("https://www.sp.senai.br/*"),
 				QStringLiteral("*.sp.senai.br")
 			}
@@ -143,6 +144,31 @@ inline const QVector<AllowedSiteService>& allowedSiteServices()
 				QStringLiteral("challenges.cloudflare.com"),
 				QStringLiteral("*.canva.link"),
 				QStringLiteral("*.canva.ai")
+			}
+		},
+		{
+			QStringLiteral("figma"), QStringLiteral("Figma"),
+			{
+				QStringLiteral("figma.com"),
+				QStringLiteral("*.figma.com"),
+				QStringLiteral("*.figma.site"),
+				QStringLiteral("*.makeproxy-c.figma.site"),
+				QStringLiteral("*.makeproxy-m.figma.site"),
+				QStringLiteral("*.awswaf.com"),
+				QStringLiteral("*.esm.sh"),
+				QStringLiteral("*.jsdelivr.net"),
+				QStringLiteral("*.figma.app"),
+				QStringLiteral("*.arkoselabs.com"),
+				QStringLiteral("*.weavy.ai"),
+				QStringLiteral("*.figmaweave.com"),
+				QStringLiteral("*.prodregistryv2.org")
+			}
+		},
+		{
+			QStringLiteral("identidadeSenai"), QStringLiteral("Identidade SENAI"),
+			{
+				QStringLiteral("https://identidade.senai.br/*"),
+				QStringLiteral("*.identidade.senai.br")
 			}
 		},
 		{
