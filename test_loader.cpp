@@ -46,18 +46,22 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: FeatureProviderInterface unavailable\n");
         return 3;
     }
-    bool hasMute = false;
-    bool hasRelease = false;
+    QStringList featureNames;
     for (const auto& feature : featureProvider->featureList()) {
         const auto featureName = feature.name();
         fprintf(stderr, "Feature: %s\n", featureName.toUtf8().constData());
-        hasMute = hasMute || featureName == QStringLiteral("ClassroomMuteSound");
-        hasRelease = hasRelease || featureName == QStringLiteral("ClassroomReleaseSound");
+        featureNames.append(featureName);
     }
-    if (!hasMute || !hasRelease) {
-        fprintf(stderr, "ERROR: classroom audio features missing\n");
+    const QStringList requiredFeatures{
+        QStringLiteral("InternetBlockTotal"),
+        QStringLiteral("InternetBlockWhitelist"),
+        QStringLiteral("InternetAllowAll"),
+        QStringLiteral("InternetConfigure")
+    };
+    if (featureNames != requiredFeatures) {
+        fprintf(stderr, "ERROR: the InternetControl feature list is incomplete or contains removed features\n");
         return 4;
     }
-    fprintf(stderr, "Classroom audio features: available\n");
+    fprintf(stderr, "InternetControl features: available\n");
     return 0;
 }

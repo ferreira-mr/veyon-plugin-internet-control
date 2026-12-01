@@ -49,8 +49,6 @@ add_library(internetcontrol SHARED
     src/InternetControlDialog.h
     src/platform/WindowsFirewallManager.cpp
     src/platform/WindowsFirewallManager.h
-    src/platform/WindowsAudioManager.cpp
-    src/platform/WindowsAudioManager.h
     src/platform/WindowsPolicyManager.cpp
     src/platform/WindowsPolicyManager.h
     src/resources/internetcontrol.qrc

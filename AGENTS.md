@@ -15,8 +15,6 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
                       |  - InternetBlockWhitelist   |
                       |  - InternetAllowAll         |
                       |  - InternetConfigure        |
-                      |  - ClassroomMuteSound       |
-                      |  - ClassroomReleaseSound    |
                       +--------------+--------------+
                                      |
                        Feature::Uid Network Messages
@@ -35,7 +33,7 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
 |    WindowsFirewallManager   |                       |    WindowsPolicyManager     |
 | - INetFwPolicy2 COM API     |                       | - Multi-Hive Registry       |
 | - Outbound Ports 80 & 443   |                       |   (HKLM + HKU\<SID>)        |
-| - Preserves RFC 1918 & Veyon|                       | - Edge Background Suppression|
+| - Preserves RFC 1918 & Veyon|                       | - Browser policy refresh     |
 | - Fast TCP table termination|                       | - Interactive Browser Detect|
 +-----------------------------+                       |   and Relaunch as User      |
                                                       +-----------------------------+
@@ -48,8 +46,6 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
   - `InternetBlockWhitelist` (`8c0d2e3f-4a5b-6c7d-8e9f-0a1b2c3d4e5f`): Action applying the editable service catalog and custom URL filters.
   - `InternetAllowAll` (`bf3c5d6e-7f80-4a91-b2c3-d4e5f6071829`): Action that releases all sites for the current Windows logon session.
   - `InternetConfigure` (`ae2f4a5b-6c7d-8e9f-0a1b-2c3d4e5f6a7b`): Action feature opening the teacher configuration dialog.
-  - `ClassroomMuteSound` (`c91a7724-66e3-4df5-a269-02f9ee941fa1`): Action that mutes active student audio outputs.
-  - `ClassroomReleaseSound` (`d204f0c1-8a10-4a1b-8e28-3c56d8c7fa82`): Action that releases student audio outputs until the next logon.
 - **Build Toolchain:** MSYS2 MINGW64 (`g++`, `cmake`, `ninja`, Qt6). **Never use MSVC**; Veyon Windows binaries are built with MinGW GCC and are ABI-incompatible with MSVC. `build.ps1` derives the target version from matching installed `veyon-cli.exe` and `veyon-core.dll`; each plugin exports `veyonPluginBuildVersion()`. Veyon 4.11.5+ refuses plugins whose exported build version is not an exact match.
 - **Verification Tools:**
   - `find_missing_proc.exe`: Verifies PE import table of `internetcontrol.dll` against `veyon-core.dll` and system DLLs.
@@ -67,8 +63,11 @@ c:\Projetos\plugin-veyon\
 ├── README.md                       # Teacher-facing user guide & documentation
 ├── instalar_plugin.bat             # Master installer (copies DLL, sets Master configs, restarts service)
 ├── instalar_aluno.bat              # Student installer (stops Veyon, handles in-use DLL rename, starts service)
-├── perfil_sala_aluno.ps1            # Applies classroom browser, Windows, Bluetooth, and application policies
-├── otimizar_desempenho_aluno.ps1    # Disables consumer prompts without changing school sync or visual effects
+├── perfil_sala_aluno.ps1            # Isolated Chrome/Edge extension policy when called with -ExtensionsOnly
+├── otimizar_desempenho_aluno.ps1    # Legacy standalone script; not used by the student installer
+├── bloqueia-wifi.ps1                # Connects the saved SENAI Wi-Fi and restricts Wi-Fi UI for local standard users
+├── liberar_apps_bloquear_instalacao.ps1 # Clears local AppLocker execution rules while restricting common installers
+├── restaurar_windows_aluno.ps1      # Restores saved classroom/performance/plugin state and quarantines the DLL
 ├── liberar_internet_emergencia.bat # Standalone emergency unblock script (firewall + registry cleanup)
 ├── find_missing_proc.cpp/.exe      # Dependency checker for Win32 & Qt imports
 ├── test_loader.cpp/.exe            # Qt plugin verification runner
@@ -79,7 +78,6 @@ c:\Projetos\plugin-veyon\
     ├── InternetControlLog.h            # Atomic file logging to ProgramData\VeyonInternetControl\internetcontrol.log
     ├── platform/
     │   ├── WindowsFirewallManager.h/.cpp # INetFwPolicy2 COM rules and TCP table reset
-    │   ├── WindowsAudioManager.h/.cpp    # Core Audio mute control for active render endpoints
     │   └── WindowsPolicyManager.h/.cpp   # Registry policies, Edge hardening, browser restart logic
     └── resources/                      # Plugin icons (internet-block, internet-configure, internet-whitelist)
 ```
@@ -135,10 +133,10 @@ c:\Projetos\plugin-veyon\
 - Never run heavy Win32 or COM operations synchronously on the main thread of `veyon-server.exe` as this will freeze the Veyon VNC/RFB frame pipeline.
 - An atomic generation counter `s_taskGeneration` ensures that direct transitions between modes (e.g., Total Block directly to Whitelist Mode) cancel superseded background browser restart operations without double-restarting user browsers.
 - Student installs set `MachineRole=Student`; only that role applies the default allowlist automatically. The selected mode is stored against the interactive logon token and resets to the allowed-site catalog for a new Windows logon.
-- `perfil_sala_aluno.ps1` applies machine and user policies independently of InternetControl mode, writing supported settings to both registry views and targeting loaded/offline profiles plus the default profile. It adds the SENAI-SP portal to existing teacher allowlists once, then allows teachers to change that selection. It fixes Chrome and Edge startup to `https://sp.senai.br/`, removes all extensions through managed policy, clears local AppLocker executable/script rules so installed applications remain launchable from any path, hides network/display controls, and reasserts Wi-Fi adapter/software-radio state and supported monitor brightness every three seconds. MSI, Appx and Store installation policies are kept separate from application execution. Its first run snapshots registry values, service/device state, wallpaper file and local AppLocker policy for `-Restore`.
-- The student profile's scheduled Wi-Fi and brightness scripts live in ACL-protected `%OSDRIVE%\ProgramData\VeyonClassroom`; the profile leaves local AppLocker execution collections empty so these tasks and all other applications can run. WMI brightness is maintained by a SYSTEM task, and DDC/CI brightness by interactive tasks for existing local user profiles. Keep both separate from the Wi-Fi release operation so releasing WLAN filters does not stop brightness enforcement.
-- `otimizar_desempenho_aluno.ps1` has its own registry backup and `-Restore`; do not fold its restoration into the main classroom-profile backup. It suppresses personal OneDrive setup and pre-sign-in startup prompts while preserving sync for school accounts already configured and Windows visual effects.
-- Student audio is muted at each interactive logon and reasserted while muted. Teacher release lasts through the current logon and is independent of internet mode. A queued enforcement callback must re-read the latest mute command before touching audio, and every endpoint operation must verify the resulting mute state.
+- The student installer first invokes `perfil_sala_aluno.ps1 -ExtensionsOnly` to block new Chrome/Edge extensions and mark discovered installed extensions for removal, then deploys the InternetControl plugin and sets `MachineRole=Student`. Do not invoke the script's Wi-Fi or broader legacy profile modes from the installer. Keep the installed student behavior limited to the default allowed-sites mode, the teacher's allow-all/block-all commands, and extension control.
+- `restaurar_windows_aluno.ps1` must use the profile/performance backups where available, preserve copies before restoring, restore the plugin's saved browser-policy values, remove only plugin-named firewall rules, and quarantine the plugin DLL. Do not claim exact restoration for state that was never backed up, including per-profile Windows Firewall state or Wi-Fi profiles deleted by older installers.
+- `bloqueia-wifi.ps1` targets existing local accounts outside the local Administrators group. It connects the existing SENAI WLAN profile before changing per-user UI policies, hides the sign-in network selector machine-wide, backs up every registry value and supports `-Mode Restore`; do not change Wi-Fi adapter/service state or delete saved WLAN profiles. Rerun it after creating another standard local account. On Windows 11 22H2+, `DisableControlCenter` hides the full Quick Settings panel for the targeted user, including volume and brightness controls.
+- `liberar_apps_bloquear_instalacao.ps1` backs up and clears local AppLocker rules, then restricts common MSI/MSIX/Store installation paths without denying execution of installed programs; it has its own `-Mode Restore` and is invoked by `menu_wifi_admin.bat`. EXE per-user installers, Group Policy, and MDM can remain outside these local controls and must not be described as universally blocked.
 - Master actions do not depend on Veyon's designated mode state. Stopping unrelated Veyon features or closing Veyon Master must not change the student's internet mode.
 
 ---

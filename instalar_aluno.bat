@@ -10,15 +10,19 @@ if errorlevel 1 (
 )
 
 cd /d "%~dp0"
-set "PS_EXE=powershell.exe"
-if exist "%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe" set "PS_EXE=%SystemRoot%\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
 
 set "DEST=C:\Program Files\Veyon\plugins\internetcontrol.dll"
 set "SRC="
 if exist "%~dp0build\internetcontrol.dll" set "SRC=%~dp0build\internetcontrol.dll"
-if not defined SRC if exist "%~dp0internetcontrol.dll" set "SRC=%~dp0internetcontrol.dll"
+if exist "%~dp0internetcontrol.dll" set "SRC=%~dp0internetcontrol.dll"
 if not defined SRC (
     echo ERRO: O arquivo internetcontrol.dll precisa estar nesta mesma pasta!
+    pause
+    exit /b 1
+)
+set "EXTENSION_SCRIPT=%~dp0perfil_sala_aluno.ps1"
+if not exist "%EXTENSION_SCRIPT%" (
+    echo ERRO: O arquivo perfil_sala_aluno.ps1 precisa estar nesta mesma pasta!
     pause
     exit /b 1
 )
@@ -29,99 +33,51 @@ echo    Instalador do Plugin no COMPUTADOR DO ALUNO
 echo ========================================================
 echo.
 
-echo [1/5] Validando componentes do pacote...
-for %%F in ("%~dp0perfil_sala_aluno.ps1" "%~dp0otimizar_desempenho_aluno.ps1") do if not exist "%%~fF" (
-    echo ERRO: Arquivo obrigatorio ausente: %%~fF
-    pause
-    exit /b 1
-)
-for %%F in ("C:\Program Files\Veyon\veyon-cli.exe" "C:\Program Files\Veyon\veyon-core.dll") do if not exist "%%~fF" (
-    echo ERRO: Instalacao do Veyon incompleta. Arquivo ausente: %%~fF
-    pause
-    exit /b 1
-)
-"%PS_EXE%" -NoProfile -Command "$cli=(Get-Item 'C:\Program Files\Veyon\veyon-cli.exe').VersionInfo.FileVersion;$core=(Get-Item 'C:\Program Files\Veyon\veyon-core.dll').VersionInfo.FileVersion;Write-Output ('Veyon CLI='+$cli+'; core='+$core);if(-not $cli -or -not $core -or $cli -ne $core){exit 1}"
+echo [1/4] Bloqueando e removendo extensoes do Chrome e Edge...
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%EXTENSION_SCRIPT%" -ExtensionsOnly
 if errorlevel 1 (
-    echo ERRO: Os componentes do Veyon estao em versoes diferentes. Repare ou reinstale o Veyon antes de instalar o plugin.
-    pause
-    exit /b 1
-)
-"%PS_EXE%" -NoProfile -Command "$b=[IO.File]::ReadAllBytes($env:SRC);$a=[Text.Encoding]::ASCII.GetString($b);$u=[Text.Encoding]::Unicode.GetString($b);if (($a+$u) -notmatch 'ClassroomMuteSound' -or ($a+$u) -notmatch 'ClassroomReleaseSound') { exit 1 }" 2>nul
-if errorlevel 1 (
-    echo ERRO: A DLL selecionada nao contem as funcoes de audio atuais. Compile novamente com build.ps1.
+    echo.
+    echo ERRO: Nao foi possivel confirmar as politicas de extensoes.
+    echo O plugin nao foi instalado. Consulte perfil_sala.log em ProgramData\VeyonInternetControl.
     pause
     exit /b 1
 )
 
-echo [2/5] Finalizando servico e processos do Veyon...
+echo [2/4] Finalizando servico e processos do Veyon...
 call :StopVeyon
 
-echo [3/5] Instalando DLL do plugin...
+echo [3/4] Instalando internetcontrol.dll...
 call :InstallDll
 if errorlevel 1 (
+    echo.
     echo ERRO: Nao foi possivel substituir a DLL diretamente.
+    echo O arquivo pode estar bloqueado pelo Windows Defender ou aberto por outro processo.
     echo Reinicie o computador e tente novamente.
     net start VeyonService >nul 2>&1
     pause
     exit /b 1
 )
-set "INSTALL_FAILED=0"
-set "PROFILE_FAILED=0"
-"%PS_EXE%" -NoProfile -Command "$a=(Get-FileHash -LiteralPath $env:SRC).Hash;$b=(Get-FileHash -LiteralPath 'C:\Program Files\Veyon\plugins\internetcontrol.dll').Hash;if($a -ne $b){exit 1}"
-if errorlevel 1 (
-    echo ERRO: A DLL instalada nao corresponde ao arquivo do pacote.
-    net start VeyonService >nul 2>&1
-    pause
-    exit /b 1
-)
 
-echo [4/5] Aplicando perfil da sala de aula...
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0perfil_sala_aluno.ps1"
-if errorlevel 1 (
-    echo AVISO: O plugin foi copiado, mas o perfil da sala terminou com pendencias. Consulte perfil_sala.log.
-    set "PROFILE_FAILED=1"
-)
-
-echo [5/5] Aplicando ajustes do OneDrive e reiniciando o Veyon...
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0otimizar_desempenho_aluno.ps1"
-if errorlevel 1 (
-    echo ERRO: Os ajustes do OneDrive terminaram com pendencias. Consulte perfil_desempenho.log.
-    set "INSTALL_FAILED=1"
-)
+echo [4/4] Reiniciando servico Veyon...
 reg add "HKLM\SOFTWARE\VeyonInternetControl" /v MachineRole /t REG_SZ /d Student /f >nul 2>&1
 net start VeyonService >nul 2>&1
-if errorlevel 1 set "INSTALL_FAILED=1"
 
 echo.
 echo Verificando instalacao:
-set "PLUGIN_FOUND=0"
-for /l %%I in (1,1,5) do (
-    "C:\Program Files\Veyon\veyon-cli.exe" plugin list 2>nul | findstr /I /C:"InternetControl" >nul
-    if not errorlevel 1 set "PLUGIN_FOUND=1"
-    if "!PLUGIN_FOUND!"=="1" goto :PluginCheckDone
-    timeout /t 2 /nobreak >nul
-)
-:PluginCheckDone
-if "!PLUGIN_FOUND!"=="0" (
-    echo ERRO: Nao foi possivel confirmar o plugin com o veyon-cli.
-    set "INSTALL_FAILED=1"
-)
-if "!INSTALL_FAILED!"=="1" (
-    echo A instalacao do plugin precisa de correcao. Consulte os logs em C:\ProgramData\VeyonInternetControl.
-    pause
-    exit /b 2
-)
-echo ========================================================
-echo SUCESSO: Plugin InternetControl instalado no Aluno!
-echo Logs em: C:\ProgramData\VeyonInternetControl\internetcontrol.log
-echo ========================================================
-if "!PROFILE_FAILED!"=="1" (
-    echo AVISO: Algumas politicas adicionais do perfil nao foram aplicadas.
-    echo Consulte C:\ProgramData\VeyonInternetControl\perfil_sala.log.
+"C:\Program Files\Veyon\veyon-cli.exe" plugin list | findstr /I "InternetControl" >nul 2>&1
+if errorlevel 1 (
+    echo AVISO: Nao foi possivel confirmar o plugin com o veyon-cli.
+) else (
+    echo ========================================================
+    echo SUCESSO: Plugin InternetControl instalado no Aluno!
+    echo Logs em: C:\ProgramData\VeyonInternetControl\internetcontrol.log
+    echo Politicas de extensoes Chrome e Edge aplicadas; extensoes existentes serao removidas ao atualizar/reabrir o navegador.
+    echo ========================================================
 )
 echo.
 pause
 exit /b 0
+
 
 :StopVeyon
 net stop VeyonService /y >nul 2>&1

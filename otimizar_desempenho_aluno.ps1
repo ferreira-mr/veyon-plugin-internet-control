@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Restore,
     [switch]$Status
 )
@@ -9,6 +9,7 @@ $LogPath = Join-Path $LogDirectory 'perfil_desempenho.log'
 $BackupPath = Join-Path $LogDirectory 'perfil_desempenho_backup.json'
 $PolicyValues = @(
     [pscustomobject]@{ Path = 'SOFTWARE\Policies\Microsoft\OneDrive'; Name = 'DisableNewAccountDetection'; Value = 1 },
+    [pscustomobject]@{ Path = 'SOFTWARE\Policies\Microsoft\OneDrive'; Name = 'PreventNetworkTrafficPreUserSignIn'; Value = 1 },
     [pscustomobject]@{ Path = 'SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsConsumerFeatures'; Value = 1 },
     [pscustomobject]@{ Path = 'SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableConsumerAccountStateContent'; Value = 1 }
 )
@@ -40,14 +41,38 @@ function Save-OriginalPolicyValues {
         try {
             $SavedValues = @(Get-Content -LiteralPath $BackupPath -Raw -Encoding UTF8 | ConvertFrom-Json)
             $SavedKeys = @($SavedValues | ForEach-Object { "$($_.Path)|$($_.Name)|$($_.View)" })
-            $MissingKeys = foreach ($Policy in $PolicyValues) {
+            foreach ($Policy in $PolicyValues) {
                 foreach ($ViewName in @('Registry64', 'Registry32')) {
-                    $Key = "$($Policy.Path)|$($Policy.Name)|$ViewName"
-                    if ($Key -notin $SavedKeys) { $Key }
+                    $SavedKey = "$($Policy.Path)|$($Policy.Name)|$ViewName"
+                    if ($SavedKey -in $SavedKeys) { continue }
+
+                    $Key = Get-PolicyKey -Path $Policy.Path -ViewName $ViewName -Writable $false
+                    $Exists = $false
+                    $Kind = $null
+                    $Value = $null
+                    if ($Key) {
+                        try {
+                            $Exists = $Key.GetValueNames() -contains $Policy.Name
+                            if ($Exists) {
+                                $Kind = $Key.GetValueKind($Policy.Name).ToString()
+                                $Value = $Key.GetValue($Policy.Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                                if ($Kind -in @('Binary', 'None')) { $Value = [Convert]::ToBase64String([byte[]]$Value) }
+                            }
+                        }
+                        finally { $Key.Close() }
+                    }
+                    $SavedValues += [pscustomobject]@{
+                        Path = $Policy.Path
+                        Name = $Policy.Name
+                        View = $ViewName
+                        Exists = $Exists
+                        Kind = $Kind
+                        Value = $Value
+                    }
                 }
             }
-            if (@($MissingKeys).Count -eq 0) { return $true }
-            throw "O backup não contém todas as visualizações do Registro: $($MissingKeys -join ', ')."
+            ConvertTo-Json -InputObject @($SavedValues) -Depth 8 | Set-Content -LiteralPath $BackupPath -Encoding UTF8
+            return $true
         }
         catch {
             Write-PerformanceLog "Backup inválido, políticas não aplicadas: $($_.Exception.Message)" 'ERROR'
@@ -106,7 +131,7 @@ function Set-PerformancePolicies {
             catch { Write-PerformanceLog "Falha ao aplicar $($Policy.Name) em ${ViewName}: $($_.Exception.Message)" 'ERROR' }
         }
     }
-    Write-PerformanceLog 'Ofertas de conta pessoal do OneDrive e conteúdo promocional do Windows desativados. A sincronização escolar e os efeitos visuais foram preservados.'
+    Write-PerformanceLog 'Convites para conta pessoal e inicialização do OneDrive antes do primeiro acesso, além do conteúdo promocional do Windows, foram desativados. Contas escolares já configuradas continuam sincronizando.'
 }
 
 function Restore-PerformancePolicies {

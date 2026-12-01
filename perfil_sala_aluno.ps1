@@ -1,7 +1,8 @@
-﻿param(
+param(
     [switch]$AuditOnly,
     [switch]$Restore,
-    [ValidateSet('Apply', 'Release', 'Forget', 'Status')][string]$WifiMode = 'Apply',
+    [switch]$ExtensionsOnly,
+    [ValidateSet('Apply', 'Release', 'Status')][string]$WifiMode = 'Apply',
     [string]$Ssid = 'WIFI_CE368_SENAI'
 )
 
@@ -10,10 +11,12 @@ $ErrorActionPreference = 'Stop'
 $LogDirectory = Join-Path $env:ProgramData 'VeyonInternetControl'
 $LogPath = Join-Path $LogDirectory 'perfil_sala.log'
 $WallpaperDirectory = Join-Path $env:ProgramData 'VeyonClassroom'
-$WifiWatchdogPath = Join-Path $WallpaperDirectory 'reconectar_wifi.ps1'
+$WifiMonitorPath = Join-Path $WallpaperDirectory 'monitorar_wifi_sala.ps1'
+$LegacyWifiWatchdogPath = Join-Path $WallpaperDirectory 'reconectar_wifi.ps1'
 $BrightnessWatchdogPath = Join-Path $WallpaperDirectory 'manter_brilho.ps1'
 $DdcBrightnessWatchdogPath = Join-Path $WallpaperDirectory 'manter_brilho_ddc.ps1'
-$WifiWatchdogTaskName = 'VeyonClassroomReconnectWifi'
+$WifiMonitorTaskName = 'VeyonClassroomMonitorWifi'
+$LegacyWifiWatchdogTaskName = 'VeyonClassroomReconnectWifi'
 $BrightnessWatchdogTaskName = 'VeyonClassroomMaintainBrightness'
 $DdcBrightnessTaskPrefix = 'VeyonClassroomDdcBrightness_'
 $WallpaperBackupMetadataPath = Join-Path $LogDirectory 'papel-de-parede_backup.json'
@@ -335,270 +338,137 @@ function Restore-PasswordPolicy {
     catch { Write-ProfileLog "Falha ao restaurar a política de senha: $($_.Exception.Message)" 'ERROR' }
 }
 
-function Get-SavedWifiProfileNames {
-    $Output = & netsh.exe wlan show profiles 2>&1
-    foreach ($Line in $Output) {
-        if ([string]$Line -match '^\s*[^:]+:\s+(.+)$') {
-            $Name = $Matches[1].Trim()
-            if ($Name -and $Name -notmatch '^(?:Group Policy|Política de Grupo)') { $Name }
-        }
+function Invoke-WlanCommand {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+
+    $PreviousErrorActionPreference = $ErrorActionPreference
+    $Output = @()
+    $ExitCode = 1
+    try {
+        $ErrorActionPreference = 'Continue'
+        $Output = @(& netsh.exe wlan @Arguments 2>&1)
+        $ExitCode = $LASTEXITCODE
+    }
+    catch {
+        $Output = @($_.Exception.Message)
+    }
+    finally {
+        $ErrorActionPreference = $PreviousErrorActionPreference
+    }
+
+    [pscustomobject]@{
+        Output = ($Output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
+        ExitCode = [int]$ExitCode
     }
 }
 
-function Remove-OtherWifiProfiles {
-    Write-ProfileLog "Removendo perfis Wi-Fi exceto '$Ssid'."
-    foreach ($Name in (Get-SavedWifiProfileNames)) {
-        if ($Name -cne $Ssid) {
-            & netsh.exe wlan delete profile "name=$Name" | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-ProfileLog "Perfil Wi-Fi removido: $Name" }
-            else { Write-ProfileLog "Não foi possível remover o perfil Wi-Fi: $Name" 'ERROR' }
-        }
+function Test-ClassroomWifiAvailable {
+    $Networks = Invoke-WlanCommand -Arguments @('show', 'networks', 'mode=bssid')
+    $Interfaces = Invoke-WlanCommand -Arguments @('show', 'interfaces')
+    $EscapedSsid = [regex]::Escape($Ssid)
+    $NetworkPattern = "(?im)^\s*SSID\s+\d+\s*:\s*$EscapedSsid\s*$"
+    $ConnectedPattern = "(?im)^\s*SSID\s*:\s*$EscapedSsid\s*$"
+    return (($Networks.ExitCode -eq 0 -and $Networks.Output -match $NetworkPattern) -or
+        ($Interfaces.ExitCode -eq 0 -and $Interfaces.Output -match $ConnectedPattern))
+}
+
+function Get-ConnectedWifiSsid {
+    $Interfaces = Invoke-WlanCommand -Arguments @('show', 'interfaces')
+    if ($Interfaces.ExitCode -ne 0) { return '' }
+    $Match = [regex]::Match($Interfaces.Output, '(?im)^\s*SSID\s*:\s*(?<ssid>.*?)\s*$')
+    if (-not $Match.Success) { return '' }
+    return $Match.Groups['ssid'].Value.Trim()
+}
+
+function Reset-ClassroomWifiFilters {
+    # Limpa somente os filtros legados usados por este script; não remove perfis nem altera o adaptador.
+    $null = Invoke-WlanCommand -Arguments @('delete', 'filter', 'permission=allow', "ssid=$Ssid", 'networktype=infrastructure')
+    $null = Invoke-WlanCommand -Arguments @('delete', 'filter', 'permission=block', "ssid=$Ssid", 'networktype=infrastructure')
+    $null = Invoke-WlanCommand -Arguments @('delete', 'filter', 'permission=denyall', 'networktype=infrastructure')
+    $null = Invoke-WlanCommand -Arguments @('delete', 'filter', 'permission=denyall', 'networktype=adhoc')
+    $DisplayResult = Invoke-WlanCommand -Arguments @('set', 'blockednetworks', 'display=show')
+    if ($DisplayResult.ExitCode -ne 0) {
+        throw "Não foi possível restaurar a exibição padrão das redes Wi-Fi: $($DisplayResult.Output)"
     }
 }
 
 function Set-ClassroomWifiFilter {
-    Remove-OtherWifiProfiles
-
-    # Remover as regras do perfil antes de recriá-las torna a aplicação repetível.
-    & netsh.exe wlan delete filter permission=allow "ssid=$Ssid" networktype=infrastructure *> $null
-    & netsh.exe wlan delete filter permission=denyall networktype=infrastructure *> $null
-    & netsh.exe wlan delete filter permission=denyall networktype=adhoc *> $null
-
-    $AllowFilterOutput = @()
-    $AllowFilterExitCode = 1
-    try {
-        $AllowFilterOutput = @(& netsh.exe wlan add filter permission=allow "ssid=$Ssid" networktype=infrastructure 2>&1)
-        $AllowFilterExitCode = $LASTEXITCODE
-    }
-    catch { $AllowFilterOutput = @($_.Exception.Message) }
-    if ($AllowFilterExitCode -ne 0) {
-        $AllowFilterDetails = ($AllowFilterOutput | ForEach-Object { $_.ToString() }) -join ' '
-        if ($AllowFilterDetails) { $AllowFilterDetails = ": $AllowFilterDetails" }
-        Write-ProfileLog "Falha ao permitir a rede Wi-Fi '$Ssid'$AllowFilterDetails" 'ERROR'
+    # Primeiro remove a política antiga para evitar que filtros acumulados ocultem todas as redes.
+    try { Reset-ClassroomWifiFilters }
+    catch {
+        Write-ProfileLog "Não foi possível restaurar os filtros Wi-Fi anteriores: $($_.Exception.Message)" 'ERROR'
         return
     }
-    & netsh.exe wlan add filter permission=denyall networktype=infrastructure | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-ProfileLog 'Falha ao bloquear redes Wi-Fi de infraestrutura.' 'ERROR'; return }
-    & netsh.exe wlan add filter permission=denyall networktype=adhoc | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-ProfileLog 'Falha ao bloquear redes Wi-Fi ad hoc.' 'ERROR'; return }
-    & netsh.exe wlan set blockednetworks display=hide | Out-Null
-    try {
-        Save-ServiceState -Name 'WlanSvc'
-        Set-Service -Name 'WlanSvc' -StartupType Automatic -ErrorAction Stop
-        Start-Service -Name 'WlanSvc' -ErrorAction Stop
-        $ProfileOutput = & netsh.exe wlan show profiles "name=$Ssid" 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0) {
-            & netsh.exe wlan set profiletype "name=$Ssid" profiletype=all | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-ProfileLog "Não foi possível disponibilizar o perfil '$Ssid' para todos os usuários." 'ERROR' }
-            & netsh.exe wlan set profileparameter "name=$Ssid" ConnectionMode=auto autoSwitch=no | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-ProfileLog "Não foi possível configurar a conexão automática do perfil '$Ssid'." 'ERROR' }
-            & netsh.exe wlan connect "name=$Ssid" | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-ProfileLog "Não foi possível iniciar a conexão com '$Ssid'. Confira se o perfil e a senha já estão configurados no computador." 'ERROR' }
-        }
-        else {
-            Write-ProfileLog "O perfil '$Ssid' não foi encontrado. Configure-o previamente com a senha do SENAI para que o computador conecte automaticamente." 'ERROR'
-        }
-        Write-ProfileLog "Wi-Fi restrito à rede '$Ssid' com conexão automática."
+
+    $ConnectedSsid = Get-ConnectedWifiSsid
+    if ($ConnectedSsid -and $ConnectedSsid -cne $Ssid) {
+        Write-ProfileLog "O computador está conectado a outra rede Wi-Fi. O filtro não foi ativado para não interromper a conexão atual." 'WARN'
+        return
     }
-    catch { Write-ProfileLog "Falha ao preparar conexão e reconexão automática do Wi-Fi: $($_.Exception.Message)" 'ERROR' }
+
+    if (-not (Test-ClassroomWifiAvailable)) {
+        Write-ProfileLog "A rede padrão '$Ssid' não está visível nem conectada. Os filtros não foram ativados e a lista Wi-Fi permaneceu no padrão." 'WARN'
+        return
+    }
+
+    # A lista allow limita a rede que pode ser usada; display=hide oculta as demais redes da lista visual.
+    $AllowResult = Invoke-WlanCommand -Arguments @('add', 'filter', 'permission=allow', "ssid=$Ssid", 'networktype=infrastructure')
+    if ($AllowResult.ExitCode -ne 0) {
+        Write-ProfileLog "Falha ao permitir a rede Wi-Fi '$Ssid': $($AllowResult.Output)" 'ERROR'
+        return
+    }
+
+    $HideResult = Invoke-WlanCommand -Arguments @('set', 'blockednetworks', 'display=hide')
+    if ($HideResult.ExitCode -ne 0 -or -not (Test-ClassroomWifiAvailable)) {
+        Reset-ClassroomWifiFilters
+        Write-ProfileLog "A rede padrão '$Ssid' não ficou visível após aplicar o filtro. Os filtros foram revertidos para não deixar a lista Wi-Fi vazia." 'ERROR'
+        return
+    }
+
+    Write-ProfileLog "Filtro simples aplicado: somente '$Ssid' fica visível. Perfis salvos, serviço, rádio, conexão atual e conexão automática não foram alterados."
 }
 
-$WifiRadioInteropSource = @'
-using System;
-using System.Runtime.InteropServices;
-
-[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-public struct VeyonWlanInterfaceInfo
-{
-    public Guid InterfaceGuid;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Description;
-    public uint State;
-}
-
-[StructLayout(LayoutKind.Sequential)]
-public struct VeyonWlanPhyRadioState
-{
-    public uint PhyIndex;
-    public int SoftwareRadioState;
-    public int HardwareRadioState;
-}
-
-public static class VeyonClassroomWifiRadio
-{
-    [DllImport("wlanapi.dll")]
-    private static extern uint WlanOpenHandle(uint clientVersion, IntPtr reserved, out uint negotiatedVersion, out IntPtr clientHandle);
-    [DllImport("wlanapi.dll")]
-    private static extern uint WlanEnumInterfaces(IntPtr clientHandle, IntPtr reserved, out IntPtr interfaceList);
-    [DllImport("wlanapi.dll")]
-    private static extern uint WlanQueryInterface(IntPtr clientHandle, ref Guid interfaceGuid, int opcode, IntPtr reserved, out uint dataSize, out IntPtr data, out int valueType);
-    [DllImport("wlanapi.dll")]
-    private static extern uint WlanSetInterface(IntPtr clientHandle, ref Guid interfaceGuid, int opcode, uint dataSize, ref VeyonWlanPhyRadioState data, IntPtr reserved);
-    [DllImport("wlanapi.dll")]
-    private static extern void WlanFreeMemory(IntPtr memory);
-    [DllImport("wlanapi.dll")]
-    private static extern uint WlanCloseHandle(IntPtr clientHandle, IntPtr reserved);
-
-    public static void EnsureSoftwareRadioOn()
-    {
-        IntPtr clientHandle = IntPtr.Zero;
-        IntPtr interfaceList = IntPtr.Zero;
-        uint negotiatedVersion = 0;
-        if (WlanOpenHandle(2, IntPtr.Zero, out negotiatedVersion, out clientHandle) != 0) return;
-        try
-        {
-            if (WlanEnumInterfaces(clientHandle, IntPtr.Zero, out interfaceList) != 0 || interfaceList == IntPtr.Zero) return;
-            int interfaceCount = Marshal.ReadInt32(interfaceList);
-            int interfaceSize = Marshal.SizeOf(typeof(VeyonWlanInterfaceInfo));
-            for (int i = 0; i < interfaceCount; i++)
-            {
-                IntPtr item = IntPtr.Add(interfaceList, 8 + (i * interfaceSize));
-                VeyonWlanInterfaceInfo interfaceInfo = (VeyonWlanInterfaceInfo)Marshal.PtrToStructure(item, typeof(VeyonWlanInterfaceInfo));
-                uint dataSize = 0;
-                IntPtr radioState = IntPtr.Zero;
-                int valueType = 0;
-                if (WlanQueryInterface(clientHandle, ref interfaceInfo.InterfaceGuid, 4, IntPtr.Zero, out dataSize, out radioState, out valueType) != 0 || radioState == IntPtr.Zero) continue;
-                try
-                {
-                    int phyCount = Marshal.ReadInt32(radioState);
-                    for (int phy = 0; phy < phyCount && phy < 64; phy++)
-                    {
-                        int offset = 4 + (phy * 12);
-                        int softwareState = Marshal.ReadInt32(radioState, offset + 4);
-                        if (softwareState == 1) continue;
-                        VeyonWlanPhyRadioState state = new VeyonWlanPhyRadioState();
-                        state.PhyIndex = (uint)Marshal.ReadInt32(radioState, offset);
-                        state.SoftwareRadioState = 1;
-                        state.HardwareRadioState = 1;
-                        WlanSetInterface(clientHandle, ref interfaceInfo.InterfaceGuid, 4, (uint)Marshal.SizeOf(typeof(VeyonWlanPhyRadioState)), ref state, IntPtr.Zero);
-                    }
-                }
-                finally { WlanFreeMemory(radioState); }
-            }
-        }
-        finally
-        {
-            if (interfaceList != IntPtr.Zero) WlanFreeMemory(interfaceList);
-            WlanCloseHandle(clientHandle, IntPtr.Zero);
-        }
+function Remove-WifiMonitorTask {
+    foreach ($TaskName in @($WifiMonitorTaskName, $LegacyWifiWatchdogTaskName)) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    foreach ($Path in @($WifiMonitorPath, $LegacyWifiWatchdogPath)) {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     }
 }
-'@
 
-function Set-WifiReconnectTask {
-    New-Item -Path $WallpaperDirectory -ItemType Directory -Force | Out-Null
-    & icacls.exe $WallpaperDirectory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-11:(OI)(CI)RX' *> $null
-    if ($LASTEXITCODE -ne 0) { throw 'Não foi possível restringir a pasta de reconexão automática.' }
-    $EscapedSsid = $Ssid.Replace("'", "''")
-    $Watchdog = @"
-`$Ssid = '$EscapedSsid'
-`$WifiRadioInteropSource = @'
-$WifiRadioInteropSource
-'@
-if (-not ('VeyonClassroomWifiRadio' -as [type])) { Add-Type -TypeDefinition `$WifiRadioInteropSource -ErrorAction Stop }
-while (`$true) {
-    try {
-        [VeyonClassroomWifiRadio]::EnsureSoftwareRadioOn()
-        `$WifiAdapters = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
-            `$_.MediaType -match '802\.11|Wireless|Wi-Fi' -or `$_.InterfaceDescription -match '802\.11|Wireless|Wi-Fi'
-        })
-        foreach (`$Adapter in `$WifiAdapters) {
-            if (`$Adapter.Status -eq 'Disabled') {
-                Enable-NetAdapter -Name `$Adapter.Name -Confirm:`$false -ErrorAction SilentlyContinue
-            }
-        }
-        `$Connected = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {
-            `$_.Name -eq `$Ssid -and `$_.IPv4Connectivity -ne 'Disconnected'
-        }
-        if (-not `$Connected) {
-            & netsh.exe wlan connect "name=`$Ssid" | Out-Null
-        }
+function Remove-InternetControlStateValues {
+    param([string[]]$ValueNames)
+
+    $RegistryViews = @([Microsoft.Win32.RegistryView]::Registry32)
+    if ([Environment]::Is64BitOperatingSystem) {
+        $RegistryViews = @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)
     }
-    catch { }
-    Start-Sleep -Seconds 3
-}
-"@
-    Set-Content -LiteralPath $WifiWatchdogPath -Value $Watchdog -Encoding UTF8
-    & icacls.exe $WifiWatchdogPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-11:R' *> $null
-    if ($LASTEXITCODE -ne 0) { throw 'Não foi possível restringir a alteração do script de reconexão.' }
-    $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$WifiWatchdogPath`""
-    $StartupTrigger = New-ScheduledTaskTrigger -AtStartup
-    $WifiTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-    $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    Stop-ScheduledTask -TaskName $WifiWatchdogTaskName -ErrorAction SilentlyContinue
-    Register-ScheduledTask -TaskName $WifiWatchdogTaskName -Action $Action -Trigger $StartupTrigger -Principal $Principal -Settings $WifiTaskSettings -Force | Out-Null
-    Start-ScheduledTask -TaskName $WifiWatchdogTaskName
-}
 
-function Set-ScreenBrightnessTask {
-    New-Item -Path $WallpaperDirectory -ItemType Directory -Force | Out-Null
-    $BrightnessWatchdog = @"
-while (`$true) {
-    try {
-        `$Brightness = @(Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightness -ErrorAction SilentlyContinue)
-        `$BrightnessMethods = @(Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue)
-        foreach (`$Monitor in `$BrightnessMethods) {
-            `$Current = `$Brightness | Where-Object InstanceName -eq `$Monitor.InstanceName | Select-Object -First 1
-            if (`$Current -and [int]`$Current.CurrentBrightness -lt 100) { [void]`$Monitor.WmiSetBrightness(0, 100) }
-        }
-    }
-    catch { }
-    Start-Sleep -Seconds 3
-}
-"@
-    Set-Content -LiteralPath $BrightnessWatchdogPath -Value $BrightnessWatchdog -Encoding UTF8
-    & icacls.exe $BrightnessWatchdogPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-11:R' *> $null
-    if ($LASTEXITCODE -ne 0) { throw 'Não foi possível restringir o script de manutenção do brilho.' }
-    $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$BrightnessWatchdogPath`""
-    $StartupTrigger = New-ScheduledTaskTrigger -AtStartup
-    $BrightnessTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-    $Principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    Stop-ScheduledTask -TaskName $BrightnessWatchdogTaskName -ErrorAction SilentlyContinue
-    Register-ScheduledTask -TaskName $BrightnessWatchdogTaskName -Action $Action -Trigger $StartupTrigger -Principal $Principal -Settings $BrightnessTaskSettings -Force | Out-Null
-    Start-ScheduledTask -TaskName $BrightnessWatchdogTaskName
-}
-
-function Set-DdcBrightnessLogonTasks {
-    New-Item -Path $WallpaperDirectory -ItemType Directory -Force | Out-Null
-    $DdcSourceBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script:DdcBrightnessInteropSource))
-    $DdcWatchdog = @"
-`$DdcSource = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$DdcSourceBase64'))
-try { Add-Type -TypeDefinition `$DdcSource -ErrorAction Stop } catch { exit 1 }
-while (`$true) {
-    try { [void][VeyonClassroomDdcBrightness]::SetAllToMaximum() } catch { }
-    Start-Sleep -Seconds 3
-}
-"@
-    Set-Content -LiteralPath $DdcBrightnessWatchdogPath -Value $DdcWatchdog -Encoding UTF8
-    & icacls.exe $DdcBrightnessWatchdogPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-11:R' *> $null
-    if ($LASTEXITCODE -ne 0) { throw 'Não foi possível restringir o script DDC/CI de manutenção do brilho.' }
-
-    $PowerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $Action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$DdcBrightnessWatchdogPath`""
-    $DdcTaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
-    $ProfileList = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-    $Registered = 0
-    foreach ($ProfileKey in (Get-ChildItem -LiteralPath $ProfileList -ErrorAction SilentlyContinue | Where-Object PSChildName -match '^S-1-5-21-')) {
-        $Sid = $ProfileKey.PSChildName
-        $ProfilePath = [Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $ProfileKey.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath)
-        if (-not $ProfilePath -or -not (Test-Path -LiteralPath (Join-Path $ProfilePath 'NTUSER.DAT') -PathType Leaf)) { continue }
-        $LocalUser = Get-LocalUser -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -eq $Sid } | Select-Object -First 1
-        if (-not $LocalUser) { continue }
-
-        $TaskName = $DdcBrightnessTaskPrefix + $Sid.Replace('-', '_')
+    foreach ($RegistryView in $RegistryViews) {
+        $BaseKey = $null
+        $StateKey = $null
         try {
-            $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Sid
-            $Principal = New-ScheduledTaskPrincipal -UserId $Sid -LogonType Interactive -RunLevel Limited
-            Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $DdcTaskSettings -Force | Out-Null
-            $Registered++
-            if ($Sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            $BaseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $RegistryView)
+            $StateKey = $BaseKey.OpenSubKey('SOFTWARE\VeyonInternetControl', $true)
+            if ($null -eq $StateKey) { continue }
+
+            $ExistingNames = @($StateKey.GetValueNames())
+            foreach ($ValueName in $ValueNames) {
+                if ($ExistingNames -contains $ValueName) {
+                    $StateKey.DeleteValue($ValueName, $false)
+                }
             }
         }
-        catch { Write-ProfileLog "Não foi possível registrar a manutenção DDC/CI para $($LocalUser.Name): $($_.Exception.Message)" 'ERROR' }
+        catch {
+            Write-ProfileLog "Falha ao remover marcadores antigos do plugin na visualização $RegistryView`: $($_.Exception.Message)" 'ERROR'
+        }
+        finally {
+            if ($StateKey) { $StateKey.Dispose() }
+            if ($BaseKey) { $BaseKey.Dispose() }
+        }
     }
-    Write-ProfileLog "Tarefas interativas de brilho DDC/CI registradas para $Registered perfil(is) local(is)."
 }
 
 function Release-ScreenBrightnessPolicy {
@@ -613,32 +483,24 @@ function Release-ScreenBrightnessPolicy {
 }
 
 function Release-ClassroomWifiFilter {
-    Stop-ScheduledTask -TaskName $WifiWatchdogTaskName -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $WifiWatchdogTaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $WifiWatchdogPath -Force -ErrorAction SilentlyContinue
-    & netsh.exe wlan delete filter permission=denyall networktype=infrastructure | Out-Null
-    & netsh.exe wlan delete filter permission=denyall networktype=adhoc | Out-Null
-    & netsh.exe wlan delete filter permission=allow "ssid=$Ssid" networktype=infrastructure | Out-Null
-    & netsh.exe wlan set blockednetworks display=show | Out-Null
-    Write-ProfileLog 'Filtros Wi-Fi da sala removidos. Redes disponíveis conforme os filtros restantes do Windows.'
+    Remove-WifiMonitorTask
+    Reset-ClassroomWifiFilters
+    Remove-InternetControlStateValues -ValueNames @('WifiGuardSsid', 'WifiGuardConnected', 'WifiGuardCheckedAtUtc', 'WifiGuardEnabled')
+    Write-ProfileLog 'Filtro Wi-Fi da sala removido. Perfis salvos, serviço, rádio e conexão automática não foram alterados.'
 }
 
 function Show-ClassroomStatus {
     Write-Host "SSID configurado: $Ssid"
-    Write-Host "`nPerfis Wi-Fi salvos"
-    & netsh.exe wlan show profiles
-    Write-Host "`nFiltros Wi-Fi"
-    & netsh.exe wlan show filters
-    Write-Host "`nConexão atual"
-    & netsh.exe wlan show interfaces
-    Write-Host "`nTarefas de manutenção"
-    $Tasks = @(Get-ScheduledTask -TaskName $WifiWatchdogTaskName, $BrightnessWatchdogTaskName -ErrorAction SilentlyContinue)
-    $Tasks += @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object TaskName -like "$DdcBrightnessTaskPrefix*")
-    $Tasks | Select-Object TaskName, State | Format-Table -AutoSize
-    Write-Host "`nPolítica de senha"
-    & net.exe accounts
-    try { Get-LocalUser | Where-Object Enabled | Select-Object Name, PasswordExpires, PasswordNeverExpires | Format-Table -AutoSize }
-    catch { Write-ProfileLog "Não foi possível consultar as contas locais: $($_.Exception.Message)" 'ERROR' }
+    $Commands = @(
+        [pscustomobject]@{ Name = 'show interfaces'; Arguments = @('show', 'interfaces') },
+        [pscustomobject]@{ Name = 'show networks mode=bssid'; Arguments = @('show', 'networks', 'mode=bssid') },
+        [pscustomobject]@{ Name = 'show filters'; Arguments = @('show', 'filters') }
+    )
+    foreach ($Command in $Commands) {
+        $Result = Invoke-WlanCommand -Arguments $Command.Arguments
+        Write-Host "`nnetsh wlan $($Command.Name)"
+        Write-Host $Result.Output
+    }
 }
 
 $script:DdcBrightnessInteropSource = @'
@@ -773,53 +635,6 @@ function Initialize-DdcBrightnessInterop {
     if (-not ('VeyonClassroomDdcBrightness' -as [type])) {
         Add-Type -TypeDefinition $script:DdcBrightnessInteropSource -ErrorAction Stop
     }
-}
-
-function Set-ScreenBrightnessMaximum {
-    $WmiApplied = 0
-    $DdcApplied = 0
-    Save-ScreenBrightness
-    $BrightnessMethods = @(Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue)
-    foreach ($Monitor in $BrightnessMethods) {
-        try {
-            $Result = $Monitor.WmiSetBrightness(0, 100)
-            if ([int]$Result -ne 0) { Write-ProfileLog "WmiSetBrightness retornou $Result para $($Monitor.InstanceName)." 'ERROR' }
-            else { $WmiApplied++ }
-        }
-        catch { Write-ProfileLog "Falha ao ajustar brilho WMI em $($Monitor.InstanceName): $($_.Exception.Message)" 'ERROR' }
-    }
-    try {
-        Initialize-DdcBrightnessInterop
-        $DdcApplied = [VeyonClassroomDdcBrightness]::SetAllToMaximum()
-    }
-    catch { Write-ProfileLog "Não foi possível ajustar o brilho DDC/CI: $($_.Exception.Message)" 'ERROR' }
-    if ($WmiApplied + $DdcApplied -eq 0) {
-        Write-ProfileLog 'Este equipamento não expõe controle de brilho WMI ou DDC/CI compatível; nenhum ajuste foi feito.' 'ERROR'
-    }
-    else {
-        Write-ProfileLog "Brilho ajustado ao máximo em $WmiApplied monitor(es) WMI e $DdcApplied monitor(es) DDC/CI."
-    }
-}
-
-function Save-ScreenBrightness {
-    if (Test-Path -LiteralPath $BrightnessBackupPath) { return }
-    $OriginalBrightness = @()
-    $DdcBrightness = @()
-    try {
-        $OriginalBrightness = @(Get-WmiObject -Namespace root\wmi -Class WmiMonitorBrightness -ErrorAction SilentlyContinue | ForEach-Object {
-            [pscustomobject]@{ InstanceName = $_.InstanceName; Brightness = [int]$_.CurrentBrightness }
-        })
-    }
-    catch { Write-ProfileLog "Não foi possível salvar o brilho WMI original: $($_.Exception.Message)" 'ERROR' }
-    try {
-        Initialize-DdcBrightnessInterop
-    }
-    catch { Write-ProfileLog "Não foi possível inicializar o backup DDC/CI: $($_.Exception.Message)" 'ERROR' }
-    if ('VeyonClassroomDdcBrightness' -as [type]) {
-        try { $DdcBrightness = @([VeyonClassroomDdcBrightness]::ReadBrightness()) }
-        catch { Write-ProfileLog "Não foi possível salvar o brilho DDC/CI original: $($_.Exception.Message)" 'ERROR' }
-    }
-    ConvertTo-Json -InputObject ([pscustomobject]@{ Wmi = @($OriginalBrightness); Ddc = $DdcBrightness }) -Depth 5 | Set-Content -LiteralPath $BrightnessBackupPath -Encoding UTF8
 }
 
 function Restore-ScreenBrightness {
@@ -1100,14 +915,14 @@ function Set-UserProfilePolicy {
     Set-RegistryValue -Path $ExplorerPolicy -Name NoChangeStartMenu -Value 1
     Set-RegistryValue -Path $ExplorerPolicy -Name NoSetTaskbar -Value 1
     Set-RegistryValue -Path $ExplorerPolicy -Name LockTaskbar -Value 1
-    Set-RegistryValue -Path $ExplorerPolicy -Name SettingsPageVisibility -Value 'hide:personalization;lockscreen;taskbar;display;network-wifi;network-ethernet;network-airplanemode' -Type String
+    Set-RegistryValue -Path $ExplorerPolicy -Name SettingsPageVisibility -Value 'hide:personalization;lockscreen;taskbar;display;network-ethernet;network-airplanemode;network-wifisettings' -Type String
     Set-RegistryValue -Path "$HiveRoot\Software\Microsoft\Windows\CurrentVersion\Policies\ActiveDesktop" -Name NoChangingWallPaper -Value 1
-    Set-RegistryValue -Path "$HiveRoot\Software\Policies\Microsoft\Windows\Explorer" -Name DisableControlCenter -Value 1
+    Set-RegistryValue -Path "$HiveRoot\Software\Policies\Microsoft\Windows\Explorer" -Name DisableControlCenter -Value 0
 
     $NetworkConnectionsPolicy = "$HiveRoot\Software\Policies\Microsoft\Windows\Network Connections"
     Set-RegistryValue -Path $NetworkConnectionsPolicy -Name NC_LanConnect -Value 0
     Set-RegistryValue -Path $NetworkConnectionsPolicy -Name NC_LanProperties -Value 1
-    Set-RegistryValue -Path $ExplorerPolicy -Name NoNetworkConnections -Value 1
+    Set-RegistryValue -Path $ExplorerPolicy -Name NoNetworkConnections -Value 0
 
     $SystemPolicy = "$HiveRoot\Software\Microsoft\Windows\CurrentVersion\Policies\System"
     Set-RegistryValue -Path $SystemPolicy -Name NoDispAppearancePage -Value 1
@@ -1316,56 +1131,13 @@ function Set-BrowserPolicies {
     $Edge = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Policies\Microsoft\Edge'
 
     foreach ($BrowserPolicy in @($Chrome, $Edge)) {
-        Set-RegistryValue -Path $BrowserPolicy -Name BrowserSignin -Value 0
-        Set-RegistryValue -Path $BrowserPolicy -Name SyncDisabled -Value 1
-        Set-RegistryValue -Path $BrowserPolicy -Name BrowserAddPersonEnabled -Value 0
-        Set-RegistryValue -Path $BrowserPolicy -Name BrowserGuestModeEnabled -Value 0
-        Set-RegistryValue -Path $BrowserPolicy -Name ShowHomeButton -Value 1
-        Set-RegistryValue -Path $BrowserPolicy -Name BookmarkBarEnabled -Value 0
         Set-RegistryValue -Path $BrowserPolicy -Name HomepageIsNewTabPage -Value 0
         Set-RegistryValue -Path $BrowserPolicy -Name HomepageLocation -Value 'https://sp.senai.br/' -Type String
         Set-RegistryValue -Path $BrowserPolicy -Name RestoreOnStartup -Value 4
         Set-RegistryValue -Path "$BrowserPolicy\RestoreOnStartupURLs" -Name '1' -Value 'https://sp.senai.br/' -Type String
         Set-RegistryValue -Path $BrowserPolicy -Name RestoreOnStartupUserURLsEnabled -Value 0
     }
-
-    Set-RegistryValue -Path $Chrome -Name EditBookmarksEnabled -Value 0
-    Set-RegistryValue -Path $Chrome -Name NTPCustomBackgroundEnabled -Value 0
-    Set-RegistryValue -Path $Chrome -Name NTPContentSuggestionsEnabled -Value 0
-    Set-RegistryValue -Path $Chrome -Name WebAppInstallByUserEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name EditFavoritesEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name NewTabPageAllowedBackgroundTypes -Value 3
-    Set-RegistryValue -Path $Edge -Name NewTabPageContentEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name NewTabPageQuickLinksEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name NewTabPageAppLauncherEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name WebAppInstallByUserEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name HubsSidebarEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name EdgeSidebarCustomizeEnabled -Value 0
-
-    Set-RegistryValue -Path $Edge -Name BrowserAddProfileEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name BrowserGuestModeEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name InPrivateModeAvailability -Value 1
-    Set-RegistryValue -Path $Edge -Name NonRemovableProfileEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name StartupBoostEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name BackgroundModeEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name GuidedSwitchEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name ImplicitSignInEnabled -Value 0
-    Set-RegistryValue -Path $Edge -Name NonMicrosoftAccountSignInEnabled -Value 0
-
-    Set-RegistryValue -Path $Chrome -Name BrowserThemeColor -Value '{"color":"#ffffff","isDefault":true}' -Type String
-    Set-RegistryValue -Path $Chrome -Name DefaultSearchProviderEnabled -Value 1
-    Set-RegistryValue -Path $Chrome -Name DefaultSearchProviderName -Value 'Google' -Type String
-    Set-RegistryValue -Path $Chrome -Name DefaultSearchProviderKeyword -Value 'google.com' -Type String
-    Set-RegistryValue -Path $Chrome -Name DefaultSearchProviderSearchURL -Value 'https://www.google.com/search?q={searchTerms}' -Type String
-    Set-RegistryValue -Path $Chrome -Name DefaultSearchProviderSuggestURL -Value 'https://www.google.com/complete/search?output=chrome&q={searchTerms}' -Type String
-    Set-RegistryValue -Path $Chrome -Name DefaultSearchProviderIconURL -Value 'https://www.google.com/favicon.ico' -Type String
-    Set-RegistryValue -Path $Edge -Name DefaultSearchProviderEnabled -Value 1
-    Set-RegistryValue -Path $Edge -Name DefaultSearchProviderName -Value 'Bing' -Type String
-    Set-RegistryValue -Path $Edge -Name DefaultSearchProviderKeyword -Value 'bing.com' -Type String
-    Set-RegistryValue -Path $Edge -Name DefaultSearchProviderSearchURL -Value 'https://www.bing.com/search?q={searchTerms}' -Type String
-    Set-RegistryValue -Path $Edge -Name DefaultSearchProviderSuggestURL -Value 'https://www.bing.com/osjson.aspx?query={searchTerms}' -Type String
-    Set-RegistryValue -Path $Edge -Name DefaultSearchProviderIconURL -Value 'https://www.bing.com/favicon.ico' -Type String
-    Write-ProfileLog 'Políticas gerenciadas do Chrome e Edge configuradas. Extensões existentes serão removidas ao reabrir os navegadores e novas instalações ficarão bloqueadas.'
+    Write-ProfileLog 'Portal SENAI configurado como página inicial e extensões bloqueadas em Chrome e Edge.'
 }
 
 function Set-ComputerPolicies {
@@ -1501,6 +1273,27 @@ if ($Restore) {
     exit 0
 }
 
+if ($ExtensionsOnly) {
+    try {
+        $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Execute este script como Administrador.'
+        }
+        if (-not $script:PolicyBackupValid) { throw 'Não foi possível ler o backup original. O bloqueio de extensões foi interrompido para preservar as configurações anteriores.' }
+        if ($WifiMode -ne 'Apply') { throw 'Use -ExtensionsOnly sem opções de modo Wi-Fi.' }
+
+        Write-ProfileLog "Aplicando somente as políticas de extensões no computador $env:COMPUTERNAME."
+        Set-ExtensionPolicies -HiveRoot 'Registry::HKEY_LOCAL_MACHINE'
+        Write-ProfileLog 'Extensões existentes identificadas foram marcadas para remoção; novas extensões estão bloqueadas em Chrome e Edge.'
+    }
+    catch {
+        $Invocation = $_.InvocationInfo
+        Write-ProfileLog "Falha ao aplicar somente as políticas de extensões, linha $($Invocation.ScriptLineNumber): $($_.Exception.Message) - $($Invocation.Line)" 'ERROR'
+    }
+    if ($Failures.Count -gt 0) { exit 2 }
+    exit 0
+}
+
 if ($WifiMode -ne 'Apply') {
     try {
         $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -1509,7 +1302,6 @@ if ($WifiMode -ne 'Apply') {
         }
         switch ($WifiMode) {
             'Release' { Release-ClassroomWifiFilter }
-            'Forget' { Remove-OtherWifiProfiles }
             'Status' { Show-ClassroomStatus }
         }
     }
@@ -1526,69 +1318,30 @@ try {
     if (-not $script:PolicyBackupValid) { throw 'Não foi possível ler o backup original. A aplicação foi interrompida para preservar as configurações anteriores.' }
 
     Write-ProfileLog "Iniciando perfil da sala no computador $env:COMPUTERNAME."
-    $Candidates = @(@('papel-de-parede', 'papel-de-parede.jpg', 'papel-de-parede.jpeg', 'papel-de-parede.png') | ForEach-Object {
-        Join-Path $PSScriptRoot $_
-    } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
-
-    if ($Candidates.Count -eq 1) {
-        try {
-            Add-Type -AssemblyName System.Drawing
-            $Image = [System.Drawing.Image]::FromFile($Candidates[0])
-            $ImageFormatGuid = $Image.RawFormat.Guid
-            $Image.Dispose()
-            $WallpaperFileName = [IO.Path]::GetFileName($Candidates[0])
-            if (-not [IO.Path]::GetExtension($WallpaperFileName)) {
-                if ($ImageFormatGuid -eq [System.Drawing.Imaging.ImageFormat]::Jpeg.Guid) { $WallpaperFileName += '.jpg' }
-                elseif ($ImageFormatGuid -eq [System.Drawing.Imaging.ImageFormat]::Png.Guid) { $WallpaperFileName += '.png' }
-                else { throw 'O arquivo sem extensão precisa conter uma imagem JPEG ou PNG.' }
-            }
-            New-Item -Path $WallpaperDirectory -ItemType Directory -Force | Out-Null
-            $WallpaperPath = Join-Path $WallpaperDirectory $WallpaperFileName
-            Save-WallpaperOriginal -Destination $WallpaperPath
-            Copy-Item -LiteralPath $Candidates[0] -Destination $WallpaperPath -Force
-            & icacls.exe $WallpaperPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-11:R' *> $null
-            if ($LASTEXITCODE -ne 0) {
-                Write-ProfileLog 'Não foi possível restringir a gravação do arquivo permanente do plano de fundo.' 'ERROR'
-            }
-            else {
-                $script:WallpaperPath = $WallpaperPath
-                $script:WallpaperReady = $true
-                Write-ProfileLog "Imagem de fundo copiada para $WallpaperPath"
-            }
-        }
-        catch {
-            Write-ProfileLog "Imagem de fundo inválida ou inacessível em $($Candidates[0]): $($_.Exception.GetType().FullName) - $($_.Exception.Message)" 'ERROR'
-        }
+    if (Test-Path -LiteralPath $BackupPath) {
+        Write-ProfileLog 'Restaurando políticas legadas do perfil antes de aplicar o perfil simplificado.'
+        Restore-ProfileSettings
     }
-    elseif ($Candidates.Count -eq 0) {
-        Write-ProfileLog 'Nenhuma imagem de fundo foi fornecida; mantendo o plano de fundo atual.' 'INFO'
-    }
-    else {
-        Write-ProfileLog 'Mais de uma imagem de fundo foi encontrada; mantendo o plano de fundo atual.' 'INFO'
-    }
+    Write-ProfileLog 'Removendo tarefas antigas de Wi-Fi e brilho.'
+    Remove-WifiMonitorTask
+    Release-ScreenBrightnessPolicy
+    Write-ProfileLog 'Removendo marcadores legados de Wi-Fi e de modo de internet.'
+    Remove-InternetControlStateValues -ValueNames @('WifiGuardSsid', 'WifiGuardConnected', 'WifiGuardCheckedAtUtc', 'WifiGuardEnabled', 'AppliedMode', 'AppliedAllowedUrls')
 
     $ProfileSteps = @(
-        @{ Name = 'restrição de Wi-Fi'; Action = { Set-ClassroomWifiFilter } },
-        @{ Name = 'brilho máximo'; Action = { Set-ScreenBrightnessMaximum } },
-        @{ Name = 'reconexão automática de Wi-Fi'; Action = { Set-WifiReconnectTask } },
-        @{ Name = 'manutenção automática do brilho'; Action = { Set-ScreenBrightnessTask } },
-        @{ Name = 'manutenção DDC/CI por usuário'; Action = { Set-DdcBrightnessLogonTasks } },
-        @{ Name = 'política de senha'; Action = { Set-NonExpiringLocalPasswords } },
-        @{ Name = 'políticas do computador'; Action = { Set-ComputerPolicies } },
-        @{ Name = 'políticas dos navegadores'; Action = { Set-BrowserPolicies } },
-        @{ Name = 'atalhos do portal SENAI'; Action = { New-SenaiBrowserShortcuts } },
-        @{ Name = 'perfis de usuário'; Action = { Apply-PoliciesToAllProfiles } },
-        @{ Name = 'AppLocker'; Action = { Set-AppLockerBaseline } }
+        @{ Name = 'filtro da rede Wi-Fi oficial'; Action = { Set-ClassroomWifiFilter } },
+        @{ Name = 'página inicial e extensões dos navegadores'; Action = { Set-BrowserPolicies } }
     )
     foreach ($Step in $ProfileSteps) {
         try { & $($Step.Action) }
         catch { Write-ProfileLog "Falha ao aplicar $($Step.Name), linha $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message) - $($_.InvocationInfo.Line)" 'ERROR' }
     }
 
-    Write-ProfileLog 'Perfil da sala aplicado, incluindo Wi-Fi oficial e senha local sem expiração. Reinicie a estação e confira as políticas antes da distribuição.'
+    Write-ProfileLog 'Perfil simplificado aplicado. Somente o filtro Wi-Fi e as políticas de página inicial e extensões dos navegadores estão ativos.'
 }
 catch {
-    Write-ProfileLog "Erro durante a aplicação do perfil: $($_.Exception.Message)" 'ERROR'
+    $Invocation = $_.InvocationInfo
+    Write-ProfileLog "Erro durante a aplicação do perfil, linha $($Invocation.ScriptLineNumber): $($_.Exception.Message) - $($Invocation.Line)" 'ERROR'
 }
 
 if ($Failures.Count -gt 0) {
