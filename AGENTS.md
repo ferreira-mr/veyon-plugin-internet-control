@@ -50,7 +50,7 @@ The **InternetControl** plugin provides real-time, low-latency, tamper-resistant
   - `InternetConfigure` (`ae2f4a5b-6c7d-8e9f-0a1b-2c3d4e5f6a7b`): Action feature opening the teacher configuration dialog.
   - `ClassroomMuteSound` (`c91a7724-66e3-4df5-a269-02f9ee941fa1`): Action that mutes active student audio outputs.
   - `ClassroomReleaseSound` (`d204f0c1-8a10-4a1b-8e28-3c56d8c7fa82`): Action that releases student audio outputs until the next logon.
-- **Build Toolchain:** MSYS2 MINGW64 (`g++`, `cmake`, `ninja`, Qt6). **Never use MSVC**; Veyon Windows binaries are built with MinGW GCC and are ABI-incompatible with MSVC.
+- **Build Toolchain:** MSYS2 MINGW64 (`g++`, `cmake`, `ninja`, Qt6). **Never use MSVC**; Veyon Windows binaries are built with MinGW GCC and are ABI-incompatible with MSVC. `build.ps1` derives the target version from matching installed `veyon-cli.exe` and `veyon-core.dll`; each plugin exports `veyonPluginBuildVersion()`. Veyon 4.11.5+ refuses plugins whose exported build version is not an exact match.
 - **Verification Tools:**
   - `find_missing_proc.exe`: Verifies PE import table of `internetcontrol.dll` against `veyon-core.dll` and system DLLs.
   - `test_loader.exe`: Instantiates `QPluginLoader` and validates `PluginInterface` without starting the full Veyon UI.

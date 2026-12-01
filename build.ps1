@@ -12,6 +12,36 @@ if (-not (Test-Path $msysBash)) {
     exit 1
 }
 
+$veyonCliPath = "C:\Program Files\Veyon\veyon-cli.exe"
+$veyonCorePath = "C:\Program Files\Veyon\veyon-core.dll"
+foreach ($component in @($veyonCliPath, $veyonCorePath)) {
+    if (-not (Test-Path -LiteralPath $component -PathType Leaf)) {
+        Write-Error "Componente do Veyon ausente: $component"
+        exit 1
+    }
+}
+
+$cliVersion = (Get-Item -LiteralPath $veyonCliPath).VersionInfo.ProductVersion
+$coreVersion = (Get-Item -LiteralPath $veyonCorePath).VersionInfo.ProductVersion
+if (-not $cliVersion) { $cliVersion = (Get-Item -LiteralPath $veyonCliPath).VersionInfo.FileVersion }
+if (-not $coreVersion) { $coreVersion = (Get-Item -LiteralPath $veyonCorePath).VersionInfo.FileVersion }
+if ($cliVersion -notmatch '^(\d+\.\d+\.\d+)') {
+    Write-Error "Não foi possível identificar as versões do Veyon. CLI='$cliVersion'; core='$coreVersion'."
+    exit 1
+}
+$cliVersion = $Matches[1]
+if ($coreVersion -notmatch '^(\d+\.\d+\.\d+)') {
+    Write-Error "Não foi possível identificar as versões do Veyon. CLI='$cliVersion'; core='$coreVersion'."
+    exit 1
+}
+$coreVersion = $Matches[1]
+if ($cliVersion -ne $coreVersion) {
+    Write-Error "Veyon CLI ($cliVersion) e core ($coreVersion) precisam estar na mesma versão. Repare o Veyon antes do build."
+    exit 1
+}
+$veyonBuildVersion = $coreVersion
+Write-Host "==> Compilando para Veyon $veyonBuildVersion..." -ForegroundColor Cyan
+
 $buildDir = "C:\Projetos\plugin-veyon\build"
 
 if ($Clean -and (Test-Path $buildDir)) {
@@ -26,7 +56,7 @@ if (-not (Test-Path $buildDir)) {
 Write-Host "==> Configurando e compilando plugin InternetControl com MinGW-w64 e Qt6..." -ForegroundColor Cyan
 
 # Executa dentro do ambiente MINGW64 do MSYS2
-$bashCommand = "export MSYSTEM=MINGW64 && source /etc/profile && cd /c/Projetos/plugin-veyon/build && cmake -G Ninja -DCMAKE_BUILD_TYPE=Release .. && ninja"
+$bashCommand = "export MSYSTEM=MINGW64 && source /etc/profile && cd /c/Projetos/plugin-veyon/build && cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DVEYON_VERSION_STRING=$veyonBuildVersion .. && ninja"
 
 & $msysBash -lc $bashCommand
 

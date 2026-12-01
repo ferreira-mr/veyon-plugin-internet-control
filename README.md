@@ -208,6 +208,8 @@ A DLL compilada será gerada em `build\internetcontrol.dll`. Para compilar e ins
 .\build.ps1 -Deploy
 ```
 
+O `build.ps1` identifica a versão instalada do Veyon e a inclui no plugin. A partir do Veyon 4.11.5, a versão do plugin precisa ser exatamente igual à do Veyon; compile usando uma instalação correspondente à máquina de destino.
+
 ---
 
 ## 📄 Licença

@@ -3,8 +3,10 @@
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <cstdio>
+#include <cstring>
 #include "PluginInterface.h"
 #include "FeatureProviderInterface.h"
+#include "veyonconfig.h"
 
 #include <windows.h>
 
@@ -30,6 +32,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     fprintf(stderr, "Plugin name: %s\n", iface->name().toUtf8().constData());
+    const auto pluginModule = GetModuleHandleW(L"C:\\Projetos\\plugin-veyon\\build\\internetcontrol.dll");
+    const auto getBuildVersion = pluginModule
+        ? reinterpret_cast<const char* (*)()>(GetProcAddress(pluginModule, "veyonPluginBuildVersion"))
+        : nullptr;
+    if (!getBuildVersion || std::strcmp(getBuildVersion(), VEYON_VERSION) != 0) {
+        fprintf(stderr, "ERROR: Plugin build version is missing or does not match Veyon %s\n", VEYON_VERSION);
+        return 5;
+    }
+    fprintf(stderr, "Plugin build version: %s\n", getBuildVersion());
     auto featureProvider = qobject_cast<FeatureProviderInterface*>(obj);
     if (!featureProvider) {
         fprintf(stderr, "ERROR: FeatureProviderInterface unavailable\n");

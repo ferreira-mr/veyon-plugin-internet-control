@@ -49,11 +49,18 @@ net start VeyonService >nul 2>&1
 "C:\Program Files\Veyon\veyon-cli.exe" config set Master/HideOwnSession true >nul 2>&1
 
 echo [4/4] Verificando plugin carregado:
-"C:\Program Files\Veyon\veyon-cli.exe" plugin list | findstr /I "InternetControl"
+"C:\Program Files\Veyon\veyon-cli.exe" plugin list 2>nul | findstr /I /C:"InternetControl" >nul
+if errorlevel 1 (
+    echo ERRO: O Veyon nao carregou InternetControl. A DLL deve ser recompilada para a mesma versao do Veyon instalado.
+    echo Consulte o log de incompatibilidade do Veyon e confira as versoes em CMake/build.ps1.
+    pause
+    exit /b 2
+)
 
 echo.
 echo ========================================================
-echo Concluido com sucesso! Pode abrir o Veyon Master.
+echo SUCESSO: InternetControl foi carregado pelo Veyon.
+echo Pode abrir o Veyon Master.
 echo ========================================================
 echo.
 pause
